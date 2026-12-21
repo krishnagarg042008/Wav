@@ -246,7 +246,7 @@ export function PosterStudioModal({
     setSavedPath(null);
     try {
       const dataUrl = canvas.toDataURL("image/png");
-      const filename = `dhwave_${title.slice(0, 24)}_${Date.now()}.png`;
+      const filename = `wav_${title.slice(0, 24)}_${Date.now()}.png`;
       const path = await invoke<string>("save_poster_png", {
         filename,
         dataUrl,

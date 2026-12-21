@@ -1187,7 +1187,7 @@ export default function App() {
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/15 backdrop-blur-xl ring-1 ring-white/20">
               <Waves className="h-4 w-4 text-white" />
             </div>
-            <span className="text-lg font-semibold tracking-tight">dhwave</span>
+            <span className="text-lg font-semibold tracking-tight">Wav</span>
           </div>
 
           <form
