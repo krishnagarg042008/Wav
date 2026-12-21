@@ -1,0 +1,2117 @@
+import {
+  type ChangeEvent,
+  type FormEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  BarChart3,
+  Bookmark,
+  Clock,
+  Compass,
+  Disc3,
+  FolderPlus,
+  Home,
+  Library,
+  ListMusic,
+  ListPlus,
+  ListStart,
+  Loader2,
+  Maximize2,
+  Mic2,
+  Monitor,
+  Pause,
+  PictureInPicture2,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Repeat,
+  Search,
+  SkipBack,
+  SkipForward,
+  Sliders,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Waves,
+  X,
+} from "lucide-react";
+import { LiveBackdrop } from "./components/LiveBackdrop";
+import { CoverImage } from "./components/CoverImage";
+import { LyricsPanel } from "./components/LyricsPanel";
+import { DeskMode } from "./components/DeskMode";
+import { PosterStudioModal } from "./components/PosterStudioModal";
+import { AudioLabPanel } from "./components/AudioLabPanel";
+import { WrappedPanel } from "./components/WrappedPanel";
+import { PlaylistsPanel } from "./components/PlaylistsPanel";
+import {
+  DEFAULT_PALETTE,
+  ExtractedPalette,
+  extractPaletteFromImage,
+} from "./utils/colorExtractor";
+import {
+  getActiveLyricIndex,
+  ParsedLyrics,
+  parseLyrics,
+} from "./utils/lyricsParser";
+import {
+  AmbientKey,
+  audioEngine,
+  EQ_PRESETS,
+  ReverbPreset,
+} from "./utils/audioEngine";
+import {
+  BookmarkItem,
+  loadBookmarks,
+  loadWrapped,
+  recordListeningTick,
+  resetWrapped,
+  saveBookmarks,
+  TrackStat,
+  WrappedData,
+} from "./utils/statsStore";
+import {
+  addTrackToPlaylist,
+  createPlaylist,
+  deletePlaylist,
+  loadPlaylists,
+  PlaylistTrack,
+  removeTrackFromPlaylist,
+  UserPlaylist,
+} from "./utils/playlistStore";
+import { buildDynamicHomeFeed, RawMusicTrack } from "./utils/homeFeed";
+import "./App.css";
+
+declare global {
+  interface Window {
+    YT: any;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+interface Track {
+  uid: string;
+  source: "ytmusic" | "local";
+  ytId?: string;
+  localUrl?: string;
+  format?: string;
+  title: string;
+  artist: string;
+  album?: string;
+  durationText: string;
+  thumbnail?: string;
+  dataThumbnail?: string;
+}
+
+interface HomeShelf {
+  id: string;
+  eyebrow: string;
+  title: string;
+  tracks: Track[];
+}
+
+interface LyricsApiResult {
+  synced_lyrics?: string | null;
+  plain_lyrics?: string | null;
+  track_name?: string | null;
+  artist_name?: string | null;
+  source: string;
+}
+
+const MOOD_CHIPS = [
+  { label: "For You", query: "__DYNAMIC__" },
+  { label: "Bollywood Hits", query: "top bollywood romantic songs" },
+  { label: "Punjabi", query: "latest punjabi hits songs" },
+  { label: "Late Night", query: "late night chill hindi lofi songs" },
+  { label: "Arijit & Chill", query: "arijit singh best songs" },
+  { label: "Hip-Hop", query: "indian hip hop desi rap hits" },
+  { label: "Workout", query: "gym phonk high energy workout songs" },
+];
+
+function formatTime(sec: number): string {
+  if (!isFinite(sec) || sec < 0) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+function durationTextToSec(text?: string): number {
+  if (!text) return 0;
+  const parts = text.split(":").map((n) => parseInt(n, 10));
+  if (parts.some((n) => isNaN(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function extractYouTubeId(input: string): string | null {
+  const match = input.match(
+    /(?:youtube\.com\/watch\?v=|youtu\.be\/|music\.youtube\.com\/watch\?v=)([a-zA-Z0-9_-]{11})/
+  );
+  return match ? match[1] : null;
+}
+
+function getTrackKey(track: Track): string {
+  return track.source === "ytmusic" && track.ytId
+    ? `yt:${track.ytId}`
+    : `local:${track.title}`;
+}
+
+function toTrack(r: RawMusicTrack): Track {
+  return {
+    uid: `ytm-${r.id}-${Math.random().toString(36).slice(2, 7)}`,
+    source: "ytmusic",
+    ytId: r.id,
+    title: r.title,
+    artist: r.artist,
+    album: r.album,
+    durationText: r.duration,
+    thumbnail: r.thumbnail,
+  };
+}
+
+function toPlaylistTrack(t: Track): PlaylistTrack {
+  return {
+    id: t.uid,
+    source: t.source,
+    ytId: t.ytId,
+    localUrl: t.localUrl,
+    format: t.format,
+    title: t.title,
+    artist: t.artist,
+    album: t.album,
+    durationText: t.durationText,
+    thumbnail: t.thumbnail,
+  };
+}
+
+function fromPlaylistTrack(t: PlaylistTrack): Track {
+  return {
+    uid: `${t.id}-${Math.random().toString(36).slice(2, 6)}`,
+    source: t.source,
+    ytId: t.ytId,
+    localUrl: t.localUrl,
+    format: t.format,
+    title: t.title,
+    artist: t.artist,
+    album: t.album,
+    durationText: t.durationText,
+    thumbnail: t.thumbnail,
+  };
+}
+
+export default function App() {
+  const [view, setView] = useState<
+    "home" | "search" | "playlists" | "player" | "audiolab" | "wrapped"
+  >("home");
+  const [playerSideTab, setPlayerSideTab] = useState<"lyrics" | "queue">(
+    "lyrics"
+  );
+  const [deskMode, setDeskMode] = useState(false);
+  const [pillOpen, setPillOpen] = useState(false);
+  const [posterLines, setPosterLines] = useState<string[] | null>(null);
+
+  const [query, setQuery] = useState("");
+  const [sugOpen, setSugOpen] = useState(false);
+  const [sugLoading, setSugLoading] = useState(false);
+  const [sugQueries, setSugQueries] = useState<string[]>([]);
+  const [sugTracks, setSugTracks] = useState<Track[]>([]);
+  const [activeSugIdx, setActiveSugIdx] = useState(-1);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("dhwave_recent_searches_v1");
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const searchBoxRef = useRef<HTMLFormElement | null>(null);
+  const sugReqIdRef = useRef(0);
+  const [activeMood, setActiveMood] = useState<string>("For You");
+  const [loadingHome, setLoadingHome] = useState(true);
+  const [homeShelves, setHomeShelves] = useState<HomeShelf[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchResults, setSearchResults] = useState<Track[]>([]);
+  const [loadingRadio, setLoadingRadio] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const [queue, setQueue] = useState<Track[]>([]);
+  const [currentIndex, setCurrentIndex] = useState<number>(-1);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(85);
+  const [muted, setMuted] = useState(false);
+  const [palette, setPalette] = useState<ExtractedPalette>(DEFAULT_PALETTE);
+
+  const [lyrics, setLyrics] = useState<ParsedLyrics | null>(null);
+  const [loadingLyrics, setLoadingLyrics] = useState(false);
+
+  const [eqGains, setEqGains] = useState<number[]>([...EQ_PRESETS.flat.gains]);
+  const [activePreset, setActivePreset] = useState<string>("flat");
+  const [reverb, setReverb] = useState<ReverbPreset>("off");
+  const [ambient, setAmbient] = useState<Record<AmbientKey, number>>({
+    rain: 0,
+    vinyl: 0,
+    cafe: 0,
+  });
+
+  const [loopA, setLoopA] = useState<number | null>(null);
+  const [loopB, setLoopB] = useState<number | null>(null);
+  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
+  const [wrapped, setWrapped] = useState<WrappedData>(() => loadWrapped());
+
+  // Playlists & Add-to-Playlist modal
+  const [playlists, setPlaylists] = useState<UserPlaylist[]>(() =>
+    loadPlaylists()
+  );
+  const [addModalTrack, setAddModalTrack] = useState<Track | null>(null);
+  const [quickPlName, setQuickPlName] = useState("");
+  const toastTimerRef = useRef<number | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const ytReadyRef = useRef(false);
+  const pendingYtIdRef = useRef<string | null>(null);
+  const consecutiveErrRef = useRef(0);
+  const activeSourceRef = useRef<"ytmusic" | "local" | null>(null);
+  const effVolRef = useRef(85);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const playNextRef = useRef<() => void>(() => {});
+  const playPrevRef = useRef<() => void>(() => {});
+  const togglePlayRef = useRef<() => void>(() => {});
+  const loopRef = useRef<{ a: number | null; b: number | null }>({
+    a: null,
+    b: null,
+  });
+
+  const currentTrack = currentIndex >= 0 ? queue[currentIndex] ?? null : null;
+  activeSourceRef.current = currentTrack?.source ?? null;
+  effVolRef.current = muted ? 0 : volume;
+
+  const sendToYtBridge = (payload: {
+    cmd: string;
+    videoId?: string;
+    time?: number;
+    volume?: number;
+  }) => {
+    invoke("yt_command", {
+      cmd: payload.cmd,
+      videoId: payload.videoId ?? null,
+      time: payload.time ?? null,
+      volume: payload.volume ?? null,
+    }).catch(() => {});
+  };
+  const ambientActiveCount = Object.values(ambient).filter((v) => v > 0).length;
+
+  const showToast = (msg: string) => {
+    setStatusMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setStatusMsg(null), 2400);
+  };
+
+  useEffect(() => {
+    loopRef.current = { a: loopA, b: loopB };
+  }, [loopA, loopB]);
+
+  const loadDynamicHome = async () => {
+    setLoadingHome(true);
+    setActiveMood("For You");
+    try {
+      const shelves = await buildDynamicHomeFeed();
+      setHomeShelves(
+        shelves.map((s) => ({
+          id: s.id,
+          eyebrow: s.eyebrow,
+          title: s.title,
+          tracks: s.tracks.map(toTrack),
+        }))
+      );
+    } catch {
+      showToast("Home feed load nahi hua — search karke play karo.");
+    } finally {
+      setLoadingHome(false);
+    }
+  };
+
+  useEffect(() => {
+    loadDynamicHome();
+  }, []);
+
+  useEffect(() => {
+    invoke<boolean>("is_yt_engine_ready")
+      .then((ready) => {
+        if (ready) {
+          ytReadyRef.current = true;
+          sendToYtBridge({ cmd: "volume", volume: effVolRef.current });
+          if (pendingYtIdRef.current) {
+            sendToYtBridge({ cmd: "load", videoId: pendingYtIdRef.current });
+            pendingYtIdRef.current = null;
+          }
+        }
+      })
+      .catch(() => {});
+
+    const unlistenPromise = listen<any>("dhwave-yt-event", (ev) => {
+      const d = ev.payload;
+      if (!d) return;
+
+      if (d.type === "ready") {
+        ytReadyRef.current = true;
+        sendToYtBridge({ cmd: "volume", volume: effVolRef.current });
+        if (pendingYtIdRef.current) {
+          sendToYtBridge({ cmd: "load", videoId: pendingYtIdRef.current });
+          pendingYtIdRef.current = null;
+        }
+      } else if (d.type === "state") {
+        if (d.state === 1) {
+          consecutiveErrRef.current = 0;
+          setIsPlaying(true);
+        } else if (d.state === 2) {
+          setIsPlaying(false);
+        } else if (d.state === 0) {
+          playNextRef.current();
+        }
+      } else if (d.type === "progress" && activeSourceRef.current === "ytmusic") {
+        const ct = Number(d.currentTime) || 0;
+        const dur = Number(d.duration) || 0;
+        setCurrentTime(ct);
+        if (dur > 0) setDuration(dur);
+
+        const { a, b } = loopRef.current;
+        if (a !== null && b !== null && b > a + 0.5 && ct >= b) {
+          sendToYtBridge({ cmd: "seek", time: a });
+          setCurrentTime(a);
+        }
+      } else if (d.type === "error") {
+        consecutiveErrRef.current += 1;
+        setIsPlaying(false);
+        if (consecutiveErrRef.current >= 3) {
+          showToast(`Playback blocked (YT ${d.code}) — koi aur version try karo.`);
+        } else {
+          showToast(`Track restricted (YT ${d.code}) — skipping to next...`);
+          setTimeout(() => playNextRef.current(), 900);
+        }
+      }
+    });
+
+    return () => {
+      unlistenPromise.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!currentTrack) return;
+    setCurrentTime(0);
+    setDuration(0);
+    setLoopA(null);
+    setLoopB(null);
+    setBookmarks(loadBookmarks(getTrackKey(currentTrack)));
+
+    recordListeningTick(
+      {
+        key: getTrackKey(currentTrack),
+        title: currentTrack.title,
+        artist: currentTrack.artist,
+        thumbnail: currentTrack.thumbnail,
+      },
+      0,
+      true
+    );
+    setWrapped(loadWrapped());
+
+    if (currentTrack.source === "local" && currentTrack.localUrl) {
+      if (ytReadyRef.current) sendToYtBridge({ cmd: "pause" });
+      const audio = audioRef.current;
+      if (audio) {
+        audioEngine.attachLocalAudio(audio);
+        audioEngine.resume();
+        audio.src = currentTrack.localUrl;
+        audio.volume = muted ? 0 : volume / 100;
+        audio.play().catch(() => {});
+        setIsPlaying(true);
+      }
+    } else if (currentTrack.source === "ytmusic" && currentTrack.ytId) {
+      audioRef.current?.pause();
+      if (ytReadyRef.current) {
+        sendToYtBridge({ cmd: "load", videoId: currentTrack.ytId });
+      } else {
+        pendingYtIdRef.current = currentTrack.ytId;
+      }
+    }
+  }, [currentTrack?.uid]);
+
+  useEffect(() => {
+    if (!isPlaying || !currentTrack) return;
+    const id = setInterval(() => {
+      recordListeningTick(
+        {
+          key: getTrackKey(currentTrack),
+          title: currentTrack.title,
+          artist: currentTrack.artist,
+          thumbnail: currentTrack.thumbnail,
+        },
+        5
+      );
+      setWrapped(loadWrapped());
+    }, 5000);
+    return () => clearInterval(id);
+  }, [isPlaying, currentTrack?.uid]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadLyrics() {
+      if (!currentTrack) {
+        setLyrics(null);
+        return;
+      }
+      // Check if user manually saved an exact lyric pick for this song
+      try {
+        const savedRaw = localStorage.getItem("dhwave_lyric_overrides_v1");
+        if (savedRaw) {
+          const map = JSON.parse(savedRaw);
+          const hit = map[getTrackKey(currentTrack)];
+          if (hit) {
+            setLyrics(hit);
+            setLoadingLyrics(false);
+            return;
+          }
+        }
+      } catch {}
+
+      setLoadingLyrics(true);
+      setLyrics(null);
+      try {
+        const res = await invoke<LyricsApiResult>("fetch_lyrics", {
+          title: currentTrack.title,
+          artist: currentTrack.artist,
+          album: currentTrack.album || "",
+          duration: durationTextToSec(currentTrack.durationText),
+          videoId: currentTrack.ytId ?? null,
+        });
+        if (!cancelled) {
+          setLyrics(
+            parseLyrics(res.synced_lyrics, res.plain_lyrics, res.source)
+          );
+        }
+      } catch {
+        if (!cancelled) setLyrics(null);
+      } finally {
+        if (!cancelled) setLoadingLyrics(false);
+      }
+    }
+    loadLyrics();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTrack?.uid]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function syncColors() {
+      if (!currentTrack?.thumbnail) {
+        setPalette(DEFAULT_PALETTE);
+        return;
+      }
+      try {
+        let imgSrc = currentTrack.dataThumbnail;
+        if (!imgSrc && currentTrack.thumbnail.startsWith("http")) {
+          imgSrc = await invoke<string>("fetch_image_data_url", {
+            url: currentTrack.thumbnail,
+          });
+          if (!cancelled && imgSrc) {
+            setQueue((prev) =>
+              prev.map((t) =>
+                t.uid === currentTrack.uid ? { ...t, dataThumbnail: imgSrc } : t
+              )
+            );
+          }
+        }
+        const extracted = await extractPaletteFromImage(
+          imgSrc || currentTrack.thumbnail
+        );
+        if (!cancelled) setPalette(extracted);
+      } catch {
+        if (!cancelled) setPalette(DEFAULT_PALETTE);
+      }
+    }
+    syncColors();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTrack?.uid]);
+
+  useEffect(() => {
+    const effVol = muted ? 0 : volume;
+    if (audioRef.current) audioRef.current.volume = effVol / 100;
+    if (ytReadyRef.current) {
+      sendToYtBridge({ cmd: "volume", volume: effVol });
+    }
+  }, [volume, muted]);
+
+  const togglePlay = () => {
+    if (!currentTrack) return;
+    audioEngine.resume();
+    if (currentTrack.source === "local" && audioRef.current) {
+      if (audioRef.current.paused) {
+        audioRef.current.play();
+        setIsPlaying(true);
+      } else {
+        audioRef.current.pause();
+        setIsPlaying(false);
+      }
+    } else if (ytReadyRef.current) {
+      sendToYtBridge({ cmd: isPlaying ? "pause" : "play" });
+    }
+  };
+
+  const playNext = () => {
+    if (queue.length === 0) return;
+    setCurrentIndex((prev) => (prev + 1) % queue.length);
+  };
+
+  const playPrev = () => {
+    if (queue.length === 0) return;
+    if (currentTime > 4) {
+      handleSeek(0);
+      return;
+    }
+    setCurrentIndex((prev) => (prev - 1 + queue.length) % queue.length);
+  };
+
+  useEffect(() => {
+    playNextRef.current = playNext;
+    playPrevRef.current = playPrev;
+    togglePlayRef.current = togglePlay;
+  });
+
+  useEffect(() => {
+    const unlistenCtrl = listen<string>("dhwave-control", (e) => {
+      if (e.payload === "toggle") togglePlayRef.current();
+      else if (e.payload === "next") playNextRef.current();
+      else if (e.payload === "prev") playPrevRef.current();
+    });
+    const unlistenVis = listen<boolean>("dhwave-pill-visibility", (e) => {
+      setPillOpen(Boolean(e.payload));
+    });
+    return () => {
+      unlistenCtrl.then((fn) => fn()).catch(() => {});
+      unlistenVis.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    const activeLyricIdx = lyrics
+      ? getActiveLyricIndex(lyrics.lines, currentTime, lyrics.isSynced)
+      : -1;
+    const lyricLine =
+      activeLyricIdx >= 0 ? lyrics?.lines[activeLyricIdx]?.text || "" : "";
+
+    invoke("sync_pill_state", {
+      state: {
+        title: currentTrack?.title || "Dhwave Ready",
+        artist: currentTrack?.artist || "Play any track",
+        thumbnail: currentTrack?.thumbnail || null,
+        lyric_line: lyricLine,
+        is_playing: isPlaying,
+        progress: duration > 0 ? Math.min(1, currentTime / duration) : 0,
+        accent: palette.colors[0] || [56, 130, 210],
+      },
+    }).catch(() => {});
+  }, [
+    currentTrack?.uid,
+    isPlaying,
+    Math.floor(currentTime * 2),
+    duration,
+    lyrics,
+    palette,
+  ]);
+
+  const handleTogglePill = async () => {
+    try {
+      const open = await invoke<boolean>("toggle_pill_window");
+      setPillOpen(open);
+    } catch (err) {
+      showToast("Dynamic Pill error: " + String(err));
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || posterLines || addModalTrack)
+        return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key.toLowerCase() === "d" && !e.metaKey && !e.ctrlKey) {
+        setDeskMode((prev) => !prev);
+      } else if (e.key.toLowerCase() === "p" && !e.metaKey && !e.ctrlKey) {
+        handleTogglePill();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
+  const handleSeek = (sec: number) => {
+    setCurrentTime(sec);
+    if (!currentTrack) return;
+    if (currentTrack.source === "local" && audioRef.current) {
+      audioRef.current.currentTime = sec;
+    } else if (ytReadyRef.current) {
+      sendToYtBridge({ cmd: "seek", time: sec });
+    }
+  };
+
+  // Play Next: insert right after currently playing track!
+  const playTrackNextInQueue = (track: Track) => {
+    const fresh: Track = {
+      ...track,
+      uid: `${track.source}-${track.ytId || track.title}-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 5)}`,
+    };
+    setQueue((prev) => {
+      if (prev.length === 0 || currentIndex < 0) {
+        setCurrentIndex(0);
+        return [fresh];
+      }
+      const next = [...prev];
+      next.splice(currentIndex + 1, 0, fresh);
+      return next;
+    });
+    showToast(`Playing next: ${track.title}`);
+  };
+
+  const addToQueue = (track: Track) => {
+    const fresh: Track = {
+      ...track,
+      uid: `ytm-${track.ytId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    };
+    setQueue((prev) => {
+      const next = [...prev, fresh];
+      if (currentIndex === -1) setCurrentIndex(0);
+      return next;
+    });
+    showToast(`Added to queue: ${track.title}`);
+  };
+
+  const handleLoopToggle = () => {
+    if (!currentTrack) return;
+    if (loopA === null) {
+      setLoopA(currentTime);
+    } else if (loopB === null) {
+      if (currentTime > loopA + 1) {
+        setLoopB(currentTime);
+        handleSeek(loopA);
+      } else {
+        setLoopA(null);
+      }
+    } else {
+      setLoopA(null);
+      setLoopB(null);
+    }
+  };
+
+  const handleAddBookmark = () => {
+    if (!currentTrack) return;
+    const key = getTrackKey(currentTrack);
+    const nextItem: BookmarkItem = {
+      id: `${Date.now()}`,
+      time: currentTime,
+      label: `Pin ${formatTime(currentTime)}`,
+    };
+    const updated = [...bookmarks, nextItem].sort((a, b) => a.time - b.time);
+    setBookmarks(updated);
+    saveBookmarks(key, updated);
+  };
+
+  const handleDeleteBookmark = (id: string) => {
+    if (!currentTrack) return;
+    const updated = bookmarks.filter((b) => b.id !== id);
+    setBookmarks(updated);
+    saveBookmarks(getTrackKey(currentTrack), updated);
+  };
+
+  const handleSelectPreset = (key: string) => {
+    const preset = EQ_PRESETS[key];
+    if (!preset) return;
+    setActivePreset(key);
+    setEqGains([...preset.gains]);
+    audioEngine.setAllGains(preset.gains);
+  };
+
+  const handleChangeBand = (idx: number, db: number) => {
+    setActivePreset("custom");
+    setEqGains((prev) => {
+      const next = [...prev];
+      next[idx] = db;
+      return next;
+    });
+    audioEngine.setBandGain(idx, db);
+  };
+
+  const handleChangeReverb = (preset: ReverbPreset) => {
+    setReverb(preset);
+    audioEngine.setReverb(preset);
+  };
+
+  const handleChangeAmbient = (key: AmbientKey, value: number) => {
+    setAmbient((prev) => ({ ...prev, [key]: value }));
+    audioEngine.setAmbientLevel(key, value);
+  };
+
+  const playTrackWithRadio = async (track: Track) => {
+    consecutiveErrRef.current = 0;
+    const fresh: Track = {
+      ...track,
+      uid: `ytm-${track.ytId}-${Date.now()}`,
+    };
+    setQueue([fresh]);
+    setCurrentIndex(0);
+    setView("player");
+
+    if (fresh.source === "ytmusic" && fresh.ytId) {
+      setLoadingRadio(true);
+      try {
+        const related = await invoke<RawMusicTrack[]>("get_up_next", {
+          videoId: fresh.ytId,
+        });
+        const radioTracks = related.map(toTrack);
+        setQueue((prev) => {
+          if (prev[0]?.uid !== fresh.uid) return prev;
+          return [prev[0], ...radioTracks];
+        });
+      } catch {
+        // ignore
+      } finally {
+        setLoadingRadio(false);
+      }
+    }
+  };
+
+  const handlePlayPlaylist = (
+    plTracks: PlaylistTrack[],
+    startIndex = 0,
+    shuffleMode = false
+  ) => {
+    if (plTracks.length === 0) return;
+    let mapped = plTracks.map(fromPlaylistTrack);
+    if (shuffleMode) {
+      mapped = [...mapped].sort(() => Math.random() - 0.5);
+      startIndex = 0;
+    }
+    setQueue(mapped);
+    setCurrentIndex(startIndex);
+    setView("player");
+  };
+
+  const replayWrappedTrack = (stat: TrackStat) => {
+    if (stat.key.startsWith("yt:")) {
+      const ytId = stat.key.slice(3);
+      playTrackWithRadio({
+        uid: `ytm-${ytId}-${Date.now()}`,
+        source: "ytmusic",
+        ytId,
+        title: stat.title,
+        artist: stat.artist,
+        durationText: "",
+        thumbnail:
+          stat.thumbnail || `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+      });
+    }
+  };
+
+  const saveRecentSearch = (term: string) => {
+    const clean = term.trim();
+    if (!clean || clean.startsWith("http")) return;
+    setRecentSearches((prev) => {
+      const next = [clean, ...prev.filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+      try {
+        localStorage.setItem("dhwave_recent_searches_v1", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const removeRecentSearch = (term: string) => {
+    setRecentSearches((prev) => {
+      const next = prev.filter((x) => x !== term);
+      try {
+        localStorage.setItem("dhwave_recent_searches_v1", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  // Debounced live search recommendations as you type
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!sugOpen) return;
+    if (trimmed.length < 2 || trimmed.startsWith("http")) {
+      setSugQueries([]);
+      setSugTracks([]);
+      setSugLoading(false);
+      setActiveSugIdx(-1);
+      return;
+    }
+
+    const reqId = ++sugReqIdRef.current;
+    setSugLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await invoke<{ queries: string[]; tracks: RawMusicTrack[] }>(
+          "get_search_suggestions",
+          { query: trimmed }
+        );
+        if (sugReqIdRef.current !== reqId) return;
+        setSugQueries(res.queries || []);
+        setSugTracks((res.tracks || []).map(toTrack));
+        setActiveSugIdx(-1);
+      } catch {
+        if (sugReqIdRef.current === reqId) {
+          setSugQueries([]);
+          setSugTracks([]);
+        }
+      } finally {
+        if (sugReqIdRef.current === reqId) setSugLoading(false);
+      }
+    }, 170);
+
+    return () => window.clearTimeout(timer);
+  }, [query, sugOpen]);
+
+  // Close suggestions dropdown on outside click
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSugOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, []);
+
+  const executeSearch = async (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return;
+    setSugOpen(false);
+    setActiveSugIdx(-1);
+
+    if (
+      trimmed.includes("open.spotify.com/playlist/") ||
+      trimmed.includes("music.apple.com/") ||
+      trimmed.includes("playlist?list=")
+    ) {
+      setView("playlists");
+      showToast("Playlists tab me Import button par yeh link paste karo!");
+      return;
+    }
+
+    const directId = extractYouTubeId(trimmed);
+    if (directId) {
+      playTrackWithRadio({
+        uid: `ytm-${directId}-${Date.now()}`,
+        source: "ytmusic",
+        ytId: directId,
+        title: "YouTube Music Track",
+        artist: directId,
+        durationText: "",
+        thumbnail: `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`,
+      });
+      return;
+    }
+
+    saveRecentSearch(trimmed);
+    setSearching(true);
+    setView("search");
+    try {
+      const res = await invoke<RawMusicTrack[]>("search_yt_music", {
+        query: trimmed,
+      });
+      setSearchResults(res.map(toTrack));
+      if (res.length === 0) showToast("Koi song nahi mila.");
+    } catch (err) {
+      showToast(`Search error: ${String(err)}`);
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const handleSearch = async (e: FormEvent) => {
+    e.preventDefault();
+    const list = query.trim().length < 2 ? recentSearches : sugQueries;
+    if (sugOpen && activeSugIdx >= 0 && list[activeSugIdx]) {
+      const picked = list[activeSugIdx];
+      setQuery(picked);
+      executeSearch(picked);
+      return;
+    }
+    executeSearch(query);
+  };
+
+  const handleMoodClick = async (label: string, moodQuery: string) => {
+    if (moodQuery === "__DYNAMIC__") {
+      loadDynamicHome();
+      return;
+    }
+    setActiveMood(label);
+    setLoadingHome(true);
+    try {
+      const res = await invoke<RawMusicTrack[]>("search_yt_music", {
+        query: moodQuery,
+      });
+      const shuffled = [...res].sort(() => Math.random() - 0.5);
+      setHomeShelves([
+        {
+          id: `mood-${label}`,
+          eyebrow: "Mood Filter",
+          title: `${label} Picks`,
+          tracks: shuffled.map(toTrack),
+        },
+      ]);
+    } catch {
+      showToast("Mood songs load nahi hue.");
+    } finally {
+      setLoadingHome(false);
+    }
+  };
+
+  const handleLocalFiles = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const localTracks: Track[] = files.map((file) => {
+      const ext = file.name.split(".").pop()?.toUpperCase() || "AUDIO";
+      const cleanTitle = file.name.replace(/\.[^/.]+$/, "");
+      return {
+        uid: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        source: "local",
+        localUrl: URL.createObjectURL(file),
+        format: ext,
+        title: cleanTitle,
+        artist: "Local Lossless",
+        durationText: ext,
+      };
+    });
+
+    setQueue((prev) => {
+      const startIdx = prev.length;
+      const next = [...prev, ...localTracks];
+      if (currentIndex === -1) setCurrentIndex(startIdx);
+      return next;
+    });
+    setView("player");
+    e.target.value = "";
+  };
+
+  const removeFromQueue = (idx: number) => {
+    setQueue((prev) => prev.filter((_, i) => i !== idx));
+    if (idx === currentIndex) {
+      setIsPlaying(false);
+      audioRef.current?.pause();
+      if (ytReadyRef.current) sendToYtBridge({ cmd: "pause" });
+      setCurrentIndex(-1);
+    } else if (idx < currentIndex) {
+      setCurrentIndex((prev) => prev - 1);
+    }
+  };
+
+  const activeArt = currentTrack?.dataThumbnail || currentTrack?.thumbnail;
+
+  return (
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden text-white">
+      <LiveBackdrop
+        palette={palette}
+        isPlaying={isPlaying}
+        thumbnail={activeArt}
+      />
+
+      <audio
+        ref={audioRef}
+        onTimeUpdate={(e) => {
+          const ct = e.currentTarget.currentTime;
+          setCurrentTime(ct);
+          const { a, b } = loopRef.current;
+          if (a !== null && b !== null && b > a + 0.5 && ct >= b) {
+            e.currentTarget.currentTime = a;
+            setCurrentTime(a);
+          }
+        }}
+        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+        onEnded={playNext}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+      />
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept="audio/*,.flac,.wav,.mp3,.m4a,.ogg"
+        onChange={handleLocalFiles}
+        className="hidden"
+      />
+
+      {deskMode && (
+        <DeskMode
+          track={
+            currentTrack
+              ? {
+                  title: currentTrack.title,
+                  artist: currentTrack.artist,
+                  album: currentTrack.album,
+                  art: activeArt,
+                }
+              : null
+          }
+          isPlaying={isPlaying}
+          currentTime={currentTime}
+          duration={duration}
+          lyrics={lyrics}
+          loadingLyrics={loadingLyrics}
+          onTogglePlay={togglePlay}
+          onNext={playNext}
+          onPrev={playPrev}
+          onSeek={handleSeek}
+          onClose={() => setDeskMode(false)}
+          onOpenPoster={(picked) => setPosterLines(picked)}
+        />
+      )}
+
+      {posterLines && currentTrack && (
+        <PosterStudioModal
+          lines={posterLines}
+          title={currentTrack.title}
+          artist={currentTrack.artist}
+          artSrc={activeArt}
+          palette={palette}
+          onClose={() => setPosterLines(null)}
+        />
+      )}
+
+      {/* Add to Playlist Quick Modal */}
+      {addModalTrack && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xl">
+          <div className="w-full max-w-sm rounded-3xl border border-white/15 bg-[#10121b]/95 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold">Add to Playlist</h3>
+                <p className="truncate text-xs text-white/55">
+                  {addModalTrack.title}
+                </p>
+              </div>
+              <button
+                onClick={() => setAddModalTrack(null)}
+                className="rounded-full p-1 text-white/60 hover:bg-white/15 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="dh-scroll mb-3 max-h-48 space-y-1.5 overflow-y-auto">
+              {playlists.length === 0 ? (
+                <p className="py-4 text-center text-xs text-white/45">
+                  Neeche naam likh kar pehli playlist banao.
+                </p>
+              ) : (
+                playlists.map((pl) => (
+                  <button
+                    key={pl.id}
+                    onClick={() => {
+                      const updated = addTrackToPlaylist(
+                        pl.id,
+                        toPlaylistTrack(addModalTrack)
+                      );
+                      setPlaylists(updated);
+                      showToast(`Added to "${pl.name}"`);
+                      setAddModalTrack(null);
+                    }}
+                    className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-2.5 text-left text-xs font-medium text-white transition hover:bg-white/15"
+                  >
+                    <span className="truncate">{pl.name}</span>
+                    <span className="text-[11px] text-white/45">
+                      {pl.tracks.length}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!quickPlName.trim()) return;
+                const updated = createPlaylist(quickPlName.trim(), "Dhwave", [
+                  toPlaylistTrack(addModalTrack),
+                ]);
+                setPlaylists(updated);
+                showToast(`Created "${quickPlName.trim()}" & added track`);
+                setQuickPlName("");
+                setAddModalTrack(null);
+              }}
+              className="flex gap-2 border-t border-white/10 pt-3"
+            >
+              <input
+                type="text"
+                value={quickPlName}
+                onChange={(e) => setQuickPlName(e.target.value)}
+                placeholder="New playlist name..."
+                className="flex-1 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs text-white placeholder-white/40 outline-none focus:border-white/35"
+              />
+              <button
+                type="submit"
+                className="rounded-xl bg-white px-3.5 py-1.5 text-xs font-semibold text-black"
+              >
+                Create
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <div
+        className={`relative z-10 flex h-full w-full flex-col transition-opacity duration-300 ${
+          deskMode ? "pointer-events-none opacity-0" : "opacity-100"
+        }`}
+      >
+        <header
+          data-tauri-drag-region
+          className="relative z-30 flex items-center justify-between gap-4 px-5 pb-3 pt-9"
+        >
+          <div className="flex items-center gap-2.5 pl-14">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/15 backdrop-blur-xl ring-1 ring-white/20">
+              <Waves className="h-4 w-4 text-white" />
+            </div>
+            <span className="text-lg font-semibold tracking-tight">dhwave</span>
+          </div>
+
+          <form
+            ref={searchBoxRef}
+            onSubmit={handleSearch}
+            className="relative flex w-full max-w-lg items-center"
+          >
+            <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-white/55" />
+            <input
+              type="text"
+              value={query}
+              onFocus={() => setSugOpen(true)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setSugOpen(true);
+              }}
+              onKeyDown={(e) => {
+                const list = query.trim().length < 2 ? recentSearches : sugQueries;
+                if (e.key === "ArrowDown" && list.length > 0) {
+                  e.preventDefault();
+                  setSugOpen(true);
+                  setActiveSugIdx((prev) => (prev + 1) % list.length);
+                } else if (e.key === "ArrowUp" && list.length > 0) {
+                  e.preventDefault();
+                  setActiveSugIdx((prev) => (prev <= 0 ? list.length - 1 : prev - 1));
+                } else if (e.key === "Escape") {
+                  setSugOpen(false);
+                  setActiveSugIdx(-1);
+                }
+              }}
+              placeholder="Search songs, albums, artists on YT Music..."
+              className="w-full rounded-full border border-white/15 bg-black/25 py-2 pl-10 pr-9 text-sm text-white placeholder-white/45 backdrop-blur-2xl outline-none transition focus:border-white/35 focus:bg-black/45"
+            />
+            {searching || sugLoading ? (
+              <Loader2 className="absolute right-3.5 h-4 w-4 animate-spin text-white/75" />
+            ) : query ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery("");
+                  setSugQueries([]);
+                  setSugTracks([]);
+                }}
+                className="absolute right-3 rounded-full p-0.5 text-white/50 hover:bg-white/15 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+
+            {/* Live Recommendations & Recent Searches Dropdown */}
+            {sugOpen &&
+              ((query.trim().length < 2 && recentSearches.length > 0) ||
+                sugQueries.length > 0 ||
+                sugTracks.length > 0) && (
+                <div className="absolute left-0 right-0 top-[calc(100%+8px)] z-50 overflow-hidden rounded-3xl border border-white/18 bg-[#0e1018]/92 p-2 shadow-[0_24px_60px_rgba(0,0,0,0.65)] backdrop-blur-3xl">
+                  {/* Recent searches when input is empty */}
+                  {query.trim().length < 2 && recentSearches.length > 0 && (
+                    <div className="space-y-0.5">
+                      <p className="px-3 pb-1 pt-1 text-[10px] font-semibold tracking-wider text-white/40 uppercase">
+                        Recent Searches
+                      </p>
+                      {recentSearches.map((term, idx) => (
+                        <div
+                          key={term}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setQuery(term);
+                            executeSearch(term);
+                          }}
+                          className={`group flex cursor-pointer items-center gap-2.5 rounded-2xl px-3 py-2 text-xs transition ${
+                            activeSugIdx === idx
+                              ? "bg-white/18 text-white"
+                              : "text-white/80 hover:bg-white/10 hover:text-white"
+                          }`}
+                        >
+                          <Clock className="h-3.5 w-3.5 shrink-0 text-white/45" />
+                          <span className="flex-1 truncate font-medium">{term}</span>
+                          <button
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              removeRecentSearch(term);
+                            }}
+                            className="rounded-full p-1 text-white/35 opacity-0 transition group-hover:opacity-100 hover:bg-white/15 hover:text-white"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Text Autocomplete Suggestions */}
+                  {query.trim().length >= 2 && sugQueries.length > 0 && (
+                    <div className="space-y-0.5">
+                      {sugQueries.map((sug, idx) => (
+                        <button
+                          key={sug}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setQuery(sug);
+                            executeSearch(sug);
+                          }}
+                          className={`flex w-full items-center gap-2.5 rounded-2xl px-3 py-2 text-left text-xs transition ${
+                            activeSugIdx === idx
+                              ? "bg-white/18 text-white"
+                              : "text-white/85 hover:bg-white/10 hover:text-white"
+                          }`}
+                        >
+                          <Search className="h-3.5 w-3.5 shrink-0 text-white/45" />
+                          <span className="flex-1 truncate font-medium">{sug}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Direct Instant-Play Song Recommendations */}
+                  {query.trim().length >= 2 && sugTracks.length > 0 && (
+                    <div
+                      className={`space-y-1 ${
+                        sugQueries.length > 0
+                          ? "mt-2 border-t border-white/10 pt-2"
+                          : ""
+                      }`}
+                    >
+                      <p className="px-3 pb-0.5 text-[10px] font-semibold tracking-wider text-white/45 uppercase">
+                        Top Songs
+                      </p>
+                      {sugTracks.map((track) => (
+                        <div
+                          key={track.uid}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setSugOpen(false);
+                            playTrackWithRadio(track);
+                          }}
+                          className="group flex cursor-pointer items-center gap-2.5 rounded-2xl px-2.5 py-1.5 transition hover:bg-white/12"
+                        >
+                          <div className="h-9 w-9 shrink-0 overflow-hidden rounded-lg bg-white/10">
+                            <CoverImage
+                              src={track.thumbnail}
+                              ytId={track.ytId}
+                              iconClassName="h-4 w-4 text-white/45"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-white">
+                              {track.title}
+                            </p>
+                            <p className="truncate text-[11px] text-white/55">
+                              {track.artist}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            title="Play Next"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              playTrackNextInQueue(track);
+                            }}
+                            className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white/80 opacity-0 transition group-hover:opacity-100 hover:bg-white hover:text-black"
+                          >
+                            <ListStart className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+          </form>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleTogglePill}
+              className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium backdrop-blur-xl transition ${
+                pillOpen
+                  ? "border-white/40 bg-white text-black"
+                  : "border-white/15 bg-white/[0.08] text-white/90 hover:bg-white/20"
+              }`}
+            >
+              <PictureInPicture2 className="h-3.5 w-3.5" />
+              <span>Dynamic Pill</span>
+            </button>
+            <button
+              onClick={() => setDeskMode(true)}
+              className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/90 backdrop-blur-xl transition hover:bg-white/20"
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              <span>Desk Mode</span>
+            </button>
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-full border border-white/20 bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-xl transition hover:bg-white/25"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              <span>Local FLAC</span>
+            </button>
+          </div>
+        </header>
+
+        {statusMsg && (
+          <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-4 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-2xl">
+            {statusMsg}
+          </div>
+        )}
+
+        <div className="flex min-h-0 flex-1 gap-4 px-5 pb-4">
+          <nav className="flex w-44 shrink-0 flex-col gap-1.5 rounded-3xl border border-white/12 bg-black/20 p-3 backdrop-blur-2xl">
+            <button
+              onClick={() => setView("home")}
+              className={`flex items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "home"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <Home className="h-4 w-4" />
+              <span>Home</span>
+            </button>
+
+            <button
+              onClick={() => setView("search")}
+              className={`flex items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "search"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <Compass className="h-4 w-4" />
+              <span>Search</span>
+            </button>
+
+            <button
+              onClick={() => setView("playlists")}
+              className={`flex items-center justify-between rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "playlists"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Library className="h-4 w-4" />
+                <span>Playlists</span>
+              </span>
+              {playlists.length > 0 && (
+                <span className="text-[11px] text-white/50">
+                  {playlists.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() => setView("player")}
+              className={`flex items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "player"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <Disc3
+                className={`h-4 w-4 ${isPlaying ? "animate-spin" : ""}`}
+                style={{ animationDuration: "6s" }}
+              />
+              <span>Now Playing</span>
+            </button>
+
+            <div className="my-1.5 border-t border-white/10" />
+
+            <button
+              onClick={() => setView("audiolab")}
+              className={`flex items-center justify-between rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "audiolab"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Sliders className="h-4 w-4" />
+                <span>Audio Lab</span>
+              </span>
+              {ambientActiveCount > 0 && (
+                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+              )}
+            </button>
+
+            <button
+              onClick={() => setView("wrapped")}
+              className={`flex items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "wrapped"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <BarChart3 className="h-4 w-4" />
+              <span>Wrapped</span>
+            </button>
+
+            <div className="mt-auto rounded-2xl border border-white/10 bg-white/[0.04] p-3 text-[11px] text-white/55">
+              <p className="font-medium text-white/80">Shortcuts</p>
+              <p className="mt-1">Space · Play / Pause</p>
+              <p className="mt-0.5">D · Desk Mode</p>
+              <p className="mt-0.5">P · Dynamic Pill</p>
+            </div>
+          </nav>
+
+          <main className="flex min-h-0 flex-1 overflow-hidden">
+            {view === "home" && (
+              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+                <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap gap-2">
+                    {MOOD_CHIPS.map((m) => (
+                      <button
+                        key={m.label}
+                        onClick={() => handleMoodClick(m.label, m.query)}
+                        className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+                          activeMood === m.label
+                            ? "border-white/40 bg-white text-black"
+                            : "border-white/15 bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    onClick={loadDynamicHome}
+                    disabled={loadingHome}
+                    className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/20 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        loadingHome ? "animate-spin" : ""
+                      }`}
+                    />
+                    <span>Refresh Picks</span>
+                  </button>
+                </div>
+
+                {loadingHome ? (
+                  <div className="flex h-64 flex-col items-center justify-center gap-3 text-white/60">
+                    <Loader2 className="h-7 w-7 animate-spin" />
+                    <p className="text-xs">
+                      Curating fresh picks for your vibe...
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-8">
+                    {homeShelves.map((shelf) => (
+                      <div key={shelf.id}>
+                        <div className="mb-3.5">
+                          <p className="text-[11px] font-medium tracking-widest text-white/50 uppercase">
+                            {shelf.eyebrow}
+                          </p>
+                          <h2 className="text-xl font-bold tracking-tight">
+                            {shelf.title}
+                          </h2>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
+                          {shelf.tracks.map((track) => (
+                            <div
+                              key={track.uid}
+                              onClick={() => playTrackWithRadio(track)}
+                              className="group cursor-pointer rounded-2xl border border-white/[0.06] bg-white/[0.05] p-3 transition hover:border-white/20 hover:bg-white/[0.12]"
+                            >
+                              <div className="relative mb-3 aspect-square w-full overflow-hidden rounded-xl bg-black/30 shadow-lg">
+                                <CoverImage
+                                  src={track.thumbnail}
+                                  ytId={track.ytId}
+                                  alt={track.title}
+                                  className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                                  iconClassName="h-10 w-10 text-white/30"
+                                />
+                                <div className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition group-hover:opacity-100">
+                                  <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white text-black shadow-xl">
+                                    <Play className="ml-0.5 h-5 w-5 fill-current" />
+                                  </div>
+                                </div>
+
+                                {/* Hover Quick Actions: Play Next & Add to Playlist */}
+                                <div className="absolute right-2 top-2 flex gap-1 opacity-0 transition group-hover:opacity-100">
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      playTrackNextInQueue(track);
+                                    }}
+                                    title="Play Next"
+                                    className="flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-md transition hover:bg-white hover:text-black"
+                                  >
+                                    <ListStart className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setAddModalTrack(track);
+                                    }}
+                                    title="Add to Playlist"
+                                    className="flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-md transition hover:bg-white hover:text-black"
+                                  >
+                                    <ListPlus className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                              <p className="truncate text-sm font-semibold text-white">
+                                {track.title}
+                              </p>
+                              <p className="mt-0.5 truncate text-xs text-white/60">
+                                {track.artist}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {view === "search" && (
+              <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+                <div className="mb-4 flex items-center justify-between">
+                  <h2 className="text-lg font-bold tracking-tight">
+                    Songs on YouTube Music
+                  </h2>
+                  <span className="text-xs text-white/50">
+                    {searchResults.length} tracks
+                  </span>
+                </div>
+
+                <div className="dh-scroll flex-1 space-y-1.5 overflow-y-auto pr-1">
+                  {searchResults.length === 0 && !searching && (
+                    <p className="py-20 text-center text-sm text-white/45">
+                      Upar koi song ya artist search karo — official square album art ke saath songs aayenge.
+                    </p>
+                  )}
+                  {searchResults.map((track) => (
+                    <div
+                      key={track.uid}
+                      onClick={() => playTrackWithRadio(track)}
+                      className="group flex cursor-pointer items-center gap-3.5 rounded-2xl border border-transparent bg-white/[0.04] p-2.5 transition hover:border-white/15 hover:bg-white/[0.12]"
+                    >
+                      <div className="h-12 w-12 shrink-0 overflow-hidden rounded-xl shadow-md">
+                        <CoverImage
+                          src={track.thumbnail}
+                          ytId={track.ytId}
+                          alt={track.title}
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold text-white">
+                          {track.title}
+                        </p>
+                        <p className="truncate text-xs text-white/60">
+                          {track.artist}
+                          {track.album ? ` · ${track.album}` : ""}
+                        </p>
+                      </div>
+                      <span className="text-xs tabular-nums text-white/45">
+                        {track.durationText}
+                      </span>
+
+                      <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playTrackNextInQueue(track);
+                          }}
+                          title="Play Next"
+                          className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/85 hover:bg-white hover:text-black"
+                        >
+                          <ListStart className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setAddModalTrack(track);
+                          }}
+                          title="Add to Playlist"
+                          className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/85 hover:bg-white hover:text-black"
+                        >
+                          <ListPlus className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            addToQueue(track);
+                          }}
+                          title="Add to Queue"
+                          className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/85 hover:bg-white hover:text-black"
+                        >
+                          <Plus className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {view === "playlists" && (
+              <PlaylistsPanel
+                playlists={playlists}
+                onCreatePlaylist={(name, source, tracks) => {
+                  const updated = createPlaylist(name, source, tracks);
+                  setPlaylists(updated);
+                  showToast(`Playlist "${name}" saved!`);
+                }}
+                onDeletePlaylist={(id) => {
+                  setPlaylists(deletePlaylist(id));
+                  showToast("Playlist deleted");
+                }}
+                onRemoveTrack={(plId, idx) => {
+                  setPlaylists(removeTrackFromPlaylist(plId, idx));
+                }}
+                onPlayPlaylist={handlePlayPlaylist}
+                onPlayNextTrack={(pt) =>
+                  playTrackNextInQueue(fromPlaylistTrack(pt))
+                }
+              />
+            )}
+
+            {view === "audiolab" && (
+              <AudioLabPanel
+                eqGains={eqGains}
+                activePreset={activePreset}
+                reverb={reverb}
+                ambient={ambient}
+                isLocalTrack={currentTrack?.source === "local"}
+                onSelectPreset={handleSelectPreset}
+                onChangeBand={handleChangeBand}
+                onChangeReverb={handleChangeReverb}
+                onChangeAmbient={handleChangeAmbient}
+              />
+            )}
+
+            {view === "wrapped" && (
+              <WrappedPanel
+                data={wrapped}
+                onReset={() => {
+                  resetWrapped();
+                  setWrapped(loadWrapped());
+                }}
+                onReplayTrack={replayWrappedTrack}
+              />
+            )}
+
+            {view === "player" && (
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[1fr_390px]">
+                <section className="flex min-h-0 flex-col items-center justify-center rounded-3xl border border-white/12 bg-black/20 p-6 text-center backdrop-blur-2xl">
+                  <div
+                    className={`relative mb-5 aspect-square w-56 max-w-[270px] overflow-hidden rounded-3xl border border-white/20 bg-white/10 shadow-[0_30px_80px_rgba(0,0,0,0.55)] transition-transform duration-500 sm:w-64 ${
+                      isPlaying ? "scale-100" : "scale-[0.94]"
+                    }`}
+                  >
+                    <CoverImage
+                      src={activeArt}
+                      ytId={currentTrack?.ytId}
+                      alt={currentTrack?.title}
+                      iconClassName="h-20 w-20 text-white/30"
+                    />
+                  </div>
+
+                  <span className="rounded-full border border-white/15 bg-white/10 px-3 py-0.5 text-[10px] font-semibold tracking-wider text-white/85 uppercase">
+                    {currentTrack
+                      ? currentTrack.source === "local"
+                        ? `LOCAL LOSSLESS · ${currentTrack.format}`
+                        : "YT MUSIC · ART TRACK"
+                      : "DHWAVE"}
+                  </span>
+
+                  <h1 className="mt-2 max-w-md truncate text-2xl font-bold tracking-tight">
+                    {currentTrack?.title || "Nothing Playing"}
+                  </h1>
+                  <p className="mt-0.5 max-w-sm truncate text-sm text-white/65">
+                    {currentTrack
+                      ? `${currentTrack.artist}${
+                          currentTrack.album ? ` · ${currentTrack.album}` : ""
+                        }`
+                      : "Home ya Search se koi song chalao"}
+                  </p>
+
+                  <div className="mt-5 w-full max-w-md">
+                    <div className="relative">
+                      {loopA !== null && loopB !== null && duration > 0 && (
+                        <div
+                          className="pointer-events-none absolute top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-emerald-400/80"
+                          style={{
+                            left: `${(loopA / duration) * 100}%`,
+                            width: `${((loopB - loopA) / duration) * 100}%`,
+                          }}
+                        />
+                      )}
+                      <input
+                        type="range"
+                        min={0}
+                        max={duration || 100}
+                        step={0.5}
+                        value={currentTime}
+                        onChange={(e) => handleSeek(Number(e.target.value))}
+                        className="dh-slider relative z-10 w-full"
+                      />
+                    </div>
+                    <div className="mt-1 flex justify-between text-[11px] tabular-nums text-white/60">
+                      <span>{formatTime(currentTime)}</span>
+                      <span>{formatTime(duration)}</span>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 flex items-center gap-7">
+                    <button
+                      onClick={playPrev}
+                      className="text-white/80 transition hover:scale-110 hover:text-white"
+                    >
+                      <SkipBack className="h-6 w-6 fill-current" />
+                    </button>
+                    <button
+                      onClick={togglePlay}
+                      className="flex h-14 w-14 items-center justify-center rounded-full bg-white text-black shadow-2xl transition hover:scale-105 active:scale-95"
+                    >
+                      {isPlaying ? (
+                        <Pause className="h-6 w-6 fill-current" />
+                      ) : (
+                        <Play className="ml-0.5 h-6 w-6 fill-current" />
+                      )}
+                    </button>
+                    <button
+                      onClick={playNext}
+                      className="text-white/80 transition hover:scale-110 hover:text-white"
+                    >
+                      <SkipForward className="h-6 w-6 fill-current" />
+                    </button>
+                  </div>
+
+                  {currentTrack && (
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        onClick={handleLoopToggle}
+                        className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition ${
+                          loopA !== null && loopB !== null
+                            ? "border-emerald-400/50 bg-emerald-400/20 text-emerald-100"
+                            : loopA !== null
+                            ? "border-amber-300/50 bg-amber-400/20 text-amber-100"
+                            : "border-white/15 bg-white/[0.07] text-white/80 hover:bg-white/15"
+                        }`}
+                      >
+                        <Repeat className="h-3 w-3" />
+                        <span>
+                          {loopA === null
+                            ? "A-B Loop"
+                            : loopB === null
+                            ? `Set B (A: ${formatTime(loopA)})`
+                            : `Loop ${formatTime(loopA)}–${formatTime(loopB)}`}
+                        </span>
+                      </button>
+
+                      <button
+                        onClick={handleAddBookmark}
+                        className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.07] px-3 py-1 text-[11px] font-medium text-white/80 transition hover:bg-white/15"
+                      >
+                        <Bookmark className="h-3 w-3" />
+                        <span>Pin</span>
+                      </button>
+
+                      <button
+                        onClick={() => setAddModalTrack(currentTrack)}
+                        className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.07] px-3 py-1 text-[11px] font-medium text-white/80 transition hover:bg-white/15"
+                      >
+                        <ListPlus className="h-3 w-3" />
+                        <span>Playlist</span>
+                      </button>
+
+                      <div className="ml-1 flex items-center gap-2">
+                        <button
+                          onClick={() => setMuted((m) => !m)}
+                          className="text-white/65 hover:text-white"
+                        >
+                          {muted || volume === 0 ? (
+                            <VolumeX className="h-4 w-4" />
+                          ) : (
+                            <Volume2 className="h-4 w-4" />
+                          )}
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={muted ? 0 : volume}
+                          onChange={(e) => {
+                            setMuted(false);
+                            setVolume(Number(e.target.value));
+                          }}
+                          className="dh-slider w-20"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {bookmarks.length > 0 && (
+                    <div className="mt-3 flex max-w-md flex-wrap items-center justify-center gap-1.5">
+                      {bookmarks.map((bm) => (
+                        <div
+                          key={bm.id}
+                          className="flex items-center gap-1 rounded-full border border-white/15 bg-white/10 py-0.5 pl-2.5 pr-1.5 text-[11px] text-white/90"
+                        >
+                          <button
+                            onClick={() => handleSeek(bm.time)}
+                            className="hover:underline"
+                          >
+                            {bm.label}
+                          </button>
+                          <button
+                            onClick={() => handleDeleteBookmark(bm.id)}
+                            className="rounded-full p-0.5 text-white/50 hover:bg-white/20 hover:text-white"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                <aside className="flex min-h-0 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/20 p-5 backdrop-blur-2xl">
+                  <div className="mb-3.5 grid grid-cols-2 gap-1 rounded-2xl bg-white/[0.06] p-1">
+                    <button
+                      onClick={() => setPlayerSideTab("lyrics")}
+                      className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition ${
+                        playerSideTab === "lyrics"
+                          ? "bg-white/18 text-white shadow-sm"
+                          : "text-white/60 hover:text-white"
+                      }`}
+                    >
+                      <Mic2 className="h-3.5 w-3.5" />
+                      <span>Lyrics</span>
+                    </button>
+                    <button
+                      onClick={() => setPlayerSideTab("queue")}
+                      className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition ${
+                        playerSideTab === "queue"
+                          ? "bg-white/18 text-white shadow-sm"
+                          : "text-white/60 hover:text-white"
+                      }`}
+                    >
+                      <Radio className="h-3.5 w-3.5" />
+                      <span>Up Next ({queue.length})</span>
+                      {loadingRadio && (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      )}
+                    </button>
+                  </div>
+
+                  {playerSideTab === "lyrics" ? (
+                    <div className="min-h-0 flex-1 overflow-hidden">
+                      <LyricsPanel
+                        lyrics={lyrics}
+                        loading={loadingLyrics}
+                        currentTime={currentTime}
+                        isPlaying={isPlaying}
+                        trackTitle={currentTrack?.title || ""}
+                        trackArtist={currentTrack?.artist || ""}
+                        onSeek={handleSeek}
+                        onOpenPoster={(picked) => setPosterLines(picked)}
+                        onSelectOverride={(parsed) => {
+                          setLyrics(parsed);
+                          if (currentTrack) {
+                            try {
+                              const raw = localStorage.getItem("dhwave_lyric_overrides_v1");
+                              const map = raw ? JSON.parse(raw) : {};
+                              map[getTrackKey(currentTrack)] = parsed;
+                              localStorage.setItem("dhwave_lyric_overrides_v1", JSON.stringify(map));
+                              showToast("Lyrics updated & saved for this song!");
+                            } catch {}
+                          }
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <div className="dh-scroll flex-1 space-y-1.5 overflow-y-auto pr-1">
+                      {queue.length === 0 ? (
+                        <div className="flex h-full flex-col items-center justify-center text-center text-xs text-white/45">
+                          <ListMusic className="mb-2 h-6 w-6 opacity-50" />
+                          <p>Koi song chalao — Up Next Radio apne aap ban jayega.</p>
+                        </div>
+                      ) : (
+                        queue.map((track, idx) => {
+                          const active = idx === currentIndex;
+                          return (
+                            <div
+                              key={track.uid}
+                              onClick={() => setCurrentIndex(idx)}
+                              className={`group flex cursor-pointer items-center gap-3 rounded-2xl p-2 transition ${
+                                active
+                                  ? "border border-white/25 bg-white/18"
+                                  : "border border-transparent hover:bg-white/[0.09]"
+                              }`}
+                            >
+                              <div className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-white/10">
+                                <CoverImage
+                                  src={track.dataThumbnail || track.thumbnail}
+                                  ytId={track.ytId}
+                                  iconClassName="h-4 w-4 text-white/50"
+                                />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-xs font-medium text-white">
+                                  {track.title}
+                                </p>
+                                <p className="truncate text-[11px] text-white/55">
+                                  {track.artist}
+                                </p>
+                              </div>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeFromQueue(idx);
+                                }}
+                                className="rounded-lg p-1 text-white/40 opacity-0 transition group-hover:opacity-100 hover:bg-white/15 hover:text-white"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </aside>
+              </div>
+            )}
+          </main>
+        </div>
+
+        {currentTrack && view !== "player" && (
+          <footer className="mx-5 mb-4 flex items-center justify-between gap-4 rounded-2xl border border-white/15 bg-black/35 px-4 py-2.5 backdrop-blur-2xl">
+            <div
+              onClick={() => setView("player")}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-3"
+            >
+              <div className="h-11 w-11 shrink-0 overflow-hidden rounded-xl shadow-md">
+                <CoverImage
+                  src={activeArt}
+                  ytId={currentTrack?.ytId}
+                  iconClassName="h-5 w-5 text-white/45"
+                />
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-white">
+                  {currentTrack.title}
+                </p>
+                <p className="truncate text-xs text-white/60">
+                  {currentTrack.artist}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-4">
+              <button
+                onClick={playPrev}
+                className="text-white/75 hover:text-white"
+              >
+                <SkipBack className="h-4 w-4 fill-current" />
+              </button>
+              <button
+                onClick={togglePlay}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-black"
+              >
+                {isPlaying ? (
+                  <Pause className="h-4 w-4 fill-current" />
+                ) : (
+                  <Play className="ml-0.5 h-4 w-4 fill-current" />
+                )}
+              </button>
+              <button
+                onClick={playNext}
+                className="text-white/75 hover:text-white"
+              >
+                <SkipForward className="h-4 w-4 fill-current" />
+              </button>
+            </div>
+
+            <div className="flex flex-1 items-center justify-end gap-3">
+              <button
+                onClick={() => setMuted((m) => !m)}
+                className="text-white/65 hover:text-white"
+              >
+                {muted || volume === 0 ? (
+                  <VolumeX className="h-4 w-4" />
+                ) : (
+                  <Volume2 className="h-4 w-4" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={muted ? 0 : volume}
+                onChange={(e) => {
+                  setMuted(false);
+                  setVolume(Number(e.target.value));
+                }}
+                className="dh-slider w-24"
+              />
+              <button
+                onClick={() => setDeskMode(true)}
+                className="rounded-lg p-1.5 text-white/65 hover:bg-white/10 hover:text-white"
+              >
+                <Monitor className="h-4 w-4" />
+              </button>
+              <button
+                onClick={() => setView("player")}
+                className="rounded-lg p-1.5 text-white/65 hover:bg-white/10 hover:text-white"
+              >
+                <Maximize2 className="h-4 w-4" />
+              </button>
+            </div>
+          </footer>
+        )}
+      </div>
+    </div>
+  );
+}
