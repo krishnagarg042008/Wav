@@ -4,7 +4,7 @@ A standalone desktop music player for **macOS** and **Windows**, built with **Ta
 
 ## Download
 
-Get the latest installer from [GitHub Releases](https://github.com/krishnagarg042008/dhwave/releases/latest):
+Get the latest installer from [GitHub Releases](https://github.com/krishnagarg042008/wav/releases/latest):
 
 | Platform | File | How to Install |
 | :--- | :--- | :--- |
@@ -33,7 +33,7 @@ A standalone desktop music player for **macOS** and **Windows**, built with **Ta
 
 ## Download
 
-Get the latest installer from [GitHub Releases](https://github.com/krishnagarg042008/dhwave/releases/latest):
+Get the latest installer from [GitHub Releases](https://github.com/krishnagarg042008/wav/releases/latest):
 
 | Platform | File | How to Install |
 | :--- | :--- | :--- |
