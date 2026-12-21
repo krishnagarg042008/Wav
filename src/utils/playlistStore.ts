@@ -14,7 +14,7 @@ export interface PlaylistTrack {
 export interface UserPlaylist {
   id: string;
   name: string;
-  source: "Dhwave" | "Spotify" | "Apple Music" | "YouTube Music";
+  source: "Wav" | "Spotify" | "Apple Music" | "YouTube Music";
   createdAt: number;
   tracks: PlaylistTrack[];
 }
@@ -42,7 +42,7 @@ export function savePlaylists(lists: UserPlaylist[]) {
 
 export function createPlaylist(
   name: string,
-  source: UserPlaylist["source"] = "Dhwave",
+  source: UserPlaylist["source"] = "Wav",
   tracks: PlaylistTrack[] = []
 ): UserPlaylist[] {
   const lists = loadPlaylists();

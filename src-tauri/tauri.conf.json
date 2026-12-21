@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Dhwave",
+  "productName": "Wav",
   "version": "1.0.0",
-  "identifier": "com.dhwave.music",
+  "identifier": "com.wav.music",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Dhwave",
+        "title": "Wav",
         "width": 1220,
         "height": 780,
         "minWidth": 920,

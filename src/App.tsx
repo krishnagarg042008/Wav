@@ -612,7 +612,7 @@ export default function App() {
 
     invoke("sync_pill_state", {
       state: {
-        title: currentTrack?.title || "Dhwave Ready",
+        title: currentTrack?.title || "Wav Ready",
         artist: currentTrack?.artist || "Play any track",
         thumbnail: currentTrack?.thumbnail || null,
         lyric_line: lyricLine,
@@ -1146,7 +1146,7 @@ export default function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!quickPlName.trim()) return;
-                const updated = createPlaylist(quickPlName.trim(), "Dhwave", [
+                const updated = createPlaylist(quickPlName.trim(), "Wav", [
                   toPlaylistTrack(addModalTrack),
                 ]);
                 setPlaylists(updated);
@@ -1761,7 +1761,7 @@ export default function App() {
                       ? currentTrack.source === "local"
                         ? `LOCAL LOSSLESS · ${currentTrack.format}`
                         : "YT MUSIC · ART TRACK"
-                      : "DHWAVE"}
+                      : "WAV"}
                   </span>
 
                   <h1 className="mt-2 max-w-md truncate text-2xl font-bold tracking-tight">

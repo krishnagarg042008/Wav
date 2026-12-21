@@ -1,4 +1,4 @@
-# Dhwave
+# Wav
 
 A standalone desktop music player for **macOS** and **Windows**, built with **Tauri v2**, **Rust**, and **React**.
 
@@ -8,8 +8,8 @@ Get the latest installer from [GitHub Releases](https://github.com/krishnagarg04
 
 | Platform | File | How to Install |
 | :--- | :--- | :--- |
-| **Windows (x64)** | `Dhwave_1.0.0_x64-setup.exe` or `.msi` | Run the installer and follow the setup steps |
-| **macOS (Apple Silicon)** | `Dhwave_1.0.0_aarch64.dmg` | Open the `.dmg` and drag **Dhwave** into **Applications** |
+| **Windows (x64)** | `Wav_1.0.0_x64-setup.exe` or `.msi` | Run the installer and follow the setup steps |
+| **macOS (Apple Silicon)** | `Wav_1.0.0_aarch64.dmg` | Open the `.dmg` and drag **Wav** into **Applications** |
 
 ### First-Run Warning (Unsigned Open-Source App)
 
@@ -18,7 +18,7 @@ Since this app is not signed with a paid developer certificate, your OS may show
 * **Windows:** Click **More info** -> **Run anyway** on the SmartScreen popup.
 * **macOS:** Open Terminal and run this command once:
   ```bash
-  xattr -cr /Applications/Dhwave.app
+  xattr -cr /Applications/Wav.app
 
 
 
@@ -27,7 +27,7 @@ const fs = require("fs");
 const T = String.fromCharCode(96).repeat(3);
 const B = String.fromCharCode(96);
 
-const readme = `# Dhwave
+const readme = `# Wav
 
 A standalone desktop music player for **macOS** and **Windows**, built with **Tauri v2**, **Rust**, and **React**.
 
@@ -37,8 +37,8 @@ Get the latest installer from [GitHub Releases](https://github.com/krishnagarg04
 
 | Platform | File | How to Install |
 | :--- | :--- | :--- |
-| **Windows (x64)** | ${B}Dhwave_1.0.0_x64-setup.exe${B} or ${B}.msi${B} | Run the installer and follow the setup steps |
-| **macOS (Apple Silicon)** | ${B}Dhwave_1.0.0_aarch64.dmg${B} | Open the ${B}.dmg${B} and drag **Dhwave** into **Applications** |
+| **Windows (x64)** | ${B}Wav_1.0.0_x64-setup.exe${B} or ${B}.msi${B} | Run the installer and follow the setup steps |
+| **macOS (Apple Silicon)** | ${B}Wav_1.0.0_aarch64.dmg${B} | Open the ${B}.dmg${B} and drag **Wav** into **Applications** |
 
 ### First-Run Warning (Unsigned Open-Source App)
 
@@ -47,7 +47,7 @@ Since this app is not signed with a paid developer certificate, your OS may show
 * **Windows:** Click **More info** -> **Run anyway** on the SmartScreen popup.
 * **macOS:** Open Terminal and run this command once:
   ${T}bash
-  xattr -cr /Applications/Dhwave.app
+  xattr -cr /Applications/Wav.app
   ${T}
 
 ## Key Features

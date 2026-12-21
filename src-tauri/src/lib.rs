@@ -1525,7 +1525,7 @@ async fn fetch_lyrics(
 
         if let Ok(res) = client
             .get("https://lrclib.net/api/get")
-            .header("User-Agent", "Dhwave/0.6.0 (Desktop Music Player)")
+            .header("User-Agent", "Wav/0.6.0 (Desktop Music Player)")
             .query(&params)
             .send()
             .await
@@ -1597,7 +1597,7 @@ async fn fetch_lyrics(
     for q in queries {
         if let Ok(res) = client
             .get("https://lrclib.net/api/search")
-            .header("User-Agent", "Dhwave/0.6.0 (Desktop Music Player)")
+            .header("User-Agent", "Wav/0.6.0 (Desktop Music Player)")
             .query(&[("q", q)])
             .send()
             .await
@@ -1761,7 +1761,7 @@ async fn search_lyrics_candidates(query: String) -> Result<Vec<LyricCandidate>, 
     // 1. LRCLIB
     if let Ok(res) = client
         .get("https://lrclib.net/api/search")
-        .header("User-Agent", "Dhwave/0.6.0 (Desktop Music Player)")
+        .header("User-Agent", "Wav/0.6.0 (Desktop Music Player)")
         .query(&[("q", trimmed)])
         .send()
         .await
@@ -1928,7 +1928,7 @@ async fn save_poster_png(filename: String, data_url: String) -> Result<String, S
         .map_err(|e| format!("Base64 decode failed: {}", e))?;
 
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map_err(|_| "Could not find home directory".to_string())?;
-    let mut dir = PathBuf::from(&home).join("Downloads").join("Dhwave-Posters");
+    let mut dir = PathBuf::from(&home).join("Downloads").join("Wav-Posters");
     if fs::create_dir_all(&dir).is_err() {
         dir = PathBuf::from(&home).join("Desktop");
     }
@@ -1974,7 +1974,7 @@ fn toggle_pill_window(app: AppHandle) -> Result<bool, String> {
         "pill",
         WebviewUrl::App("index.html?window=pill".into()),
     )
-    .title("Dhwave Pill")
+    .title("Wav Pill")
     .inner_size(268.0, 48.0)
     .decorations(false)
     .transparent(true)
@@ -2267,7 +2267,7 @@ pub fn run() {
                         "yt-engine",
                         WebviewUrl::External(url),
                     )
-                    .title("Dhwave Audio Engine")
+                    .title("Wav Audio Engine")
                     .inner_size(260.0, 260.0)
                     .visible(false)
                     .skip_taskbar(true)
@@ -2311,5 +2311,5 @@ pub fn run() {
             yt_command
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Dhwave");
+        .expect("error while running Wav");
 }

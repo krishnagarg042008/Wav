@@ -30,7 +30,7 @@ export const EQ_PRESETS: Record<string, { label: string; gains: number[] }> = {
 export type ReverbPreset = "off" | "room" | "hall" | "cathedral";
 export type AmbientKey = "rain" | "vinyl" | "cafe";
 
-class DhwaveAudioEngine {
+class WavAudioEngine {
   private ctx: AudioContext | null = null;
   private attachedEl: HTMLAudioElement | null = null;
   private eqNodes: BiquadFilterNode[] = [];
@@ -283,4 +283,4 @@ class DhwaveAudioEngine {
   }
 }
 
-export const audioEngine = new DhwaveAudioEngine();
+export const audioEngine = new WavAudioEngine();

@@ -1,4 +1,4 @@
-name: Release Dhwave
+name: Release Wav
 
 on:
   push:
@@ -44,23 +44,23 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      - name: Build and Publish Dhwave
+      - name: Build and Publish Wav
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "Dhwave v__VERSION__"
+          releaseName: "Wav v__VERSION__"
           releaseBody: |
-            ## Dhwave v__VERSION__
+            ## Wav v__VERSION__
 
             ### Download
-            - **Windows:** Download the `Dhwave_1.0.0_x64-setup.exe` installer and run it.
-            - **macOS (Apple Silicon):** Download the `.dmg` file and drag Dhwave into Applications.
+            - **Windows:** Download the `Wav_1.0.0_x64-setup.exe` installer and run it.
+            - **macOS (Apple Silicon):** Download the `.dmg` file and drag Wav into Applications.
 
             ### First-Run Note (Unsigned Open-Source Build)
             - **Windows:** If Windows SmartScreen appears, click **More info** → **Run anyway**.
-            - **macOS:** If macOS blocks the app, run `xattr -cr /Applications/Dhwave.app` in Terminal once.
+            - **macOS:** If macOS blocks the app, run `xattr -cr /Applications/Wav.app` in Terminal once.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

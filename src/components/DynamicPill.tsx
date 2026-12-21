@@ -22,7 +22,7 @@ interface PillState {
 }
 
 const EMPTY_STATE: PillState = {
-  title: "Dhwave Ready",
+  title: "Wav Ready",
   artist: "Play any track",
   thumbnail: null,
   lyric_line: "",
@@ -143,7 +143,7 @@ export function DynamicPill() {
             <div className="flex items-center gap-3">
               <button
                 onClick={() => sendControl("focus")}
-                title="Open Dhwave"
+                title="Open Wav"
                 className="h-14 w-14 shrink-0 overflow-hidden rounded-2xl bg-white/15 shadow-lg ring-1 ring-white/25 transition hover:scale-105"
               >
                 {state.thumbnail ? (

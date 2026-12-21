@@ -224,7 +224,7 @@ export function PosterStudioModal({
       const footerY = cardBottom - 10;
       ctx.fillStyle = "rgba(255,255,255,0.5)";
       ctx.font = "600 24px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.fillText("DHWAVE", padX, footerY);
+      ctx.fillText("WAV", padX, footerY);
 
       ctx.fillStyle = "rgba(255,255,255,0.32)";
       ctx.font = "500 22px -apple-system, BlinkMacSystemFont, sans-serif";

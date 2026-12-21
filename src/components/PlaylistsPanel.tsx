@@ -87,7 +87,7 @@ export function PlaylistsPanel({
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
-    onCreatePlaylist(newName.trim(), "Dhwave", []);
+    onCreatePlaylist(newName.trim(), "Wav", []);
     setNewName("");
     setShowCreate(false);
   };

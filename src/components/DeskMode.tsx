@@ -149,7 +149,7 @@ export function DeskMode({
           </div>
 
           <h1 className="mt-7 max-w-sm truncate text-2xl font-bold tracking-tight text-white drop-shadow">
-            {track?.title || "Dhwave Desk Mode"}
+            {track?.title || "Wav Desk Mode"}
           </h1>
           <p className="mt-1 max-w-xs truncate text-sm text-white/65">
             {track?.artist || "Play any song to illuminate the canvas"}
