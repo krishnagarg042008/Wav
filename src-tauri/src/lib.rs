@@ -1,3 +1,5 @@
+mod library_offline;
+mod native_features;
 use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2255,10 +2257,15 @@ fn yt_command(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let media_port = library_offline::start_media_server();
     tauri::Builder::default()
+        .manage(library_offline::MediaServerPort(media_port))
         .manage(SharedPillState(Mutex::new(None)))
         .manage(YtEngineState(Mutex::new(false)))
+        .manage(native_features::create_discord_rpc_state())
         .setup(|app| {
+            let _ = native_features::init_system_tray(app);
+            native_features::init_media_controls(app);
             let port = start_yt_engine_server(app.handle().clone());
             if port > 0 {
                 if let Ok(url) = tauri::Url::parse(&format!("http://localhost:{}/", port)) {
@@ -2308,7 +2315,19 @@ pub fn run() {
             get_pill_state,
             pill_control,
             is_yt_engine_ready,
-            yt_command
+            yt_command,
+            native_features::update_os_media,
+            native_features::update_discord_rpc,
+            native_features::clear_discord_rpc,
+            native_features::check_for_update,
+            native_features::install_app_update,
+            library_offline::pick_music_folder,
+            library_offline::get_default_music_dir,
+            library_offline::scan_local_music_folder,
+            library_offline::check_ytdlp_status,
+            library_offline::list_offline_tracks,
+            library_offline::cache_track_offline,
+            library_offline::remove_offline_track
         ])
         .run(tauri::generate_context!())
         .expect("error while running Wav");

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Disc3,
+  Image as ImageIcon,
   Minimize2,
   Pause,
   Play,
@@ -10,6 +11,7 @@ import {
 } from "lucide-react";
 import { ParsedLyrics } from "../utils/lyricsParser";
 import { LyricsPanel } from "./LyricsPanel";
+import { AudioVisualizer, VinylDisc } from "./AudioVisualizer";
 
 interface DeskModeProps {
   track: {
@@ -23,6 +25,7 @@ interface DeskModeProps {
   duration: number;
   lyrics: ParsedLyrics | null;
   loadingLyrics: boolean;
+  accent?: [number, number, number];
   onTogglePlay: () => void;
   onNext: () => void;
   onPrev: () => void;
@@ -45,6 +48,7 @@ export function DeskMode({
   duration,
   lyrics,
   loadingLyrics,
+  accent = [120, 185, 255],
   onTogglePlay,
   onNext,
   onPrev,
@@ -53,6 +57,7 @@ export function DeskMode({
   onOpenPoster,
 }: DeskModeProps) {
   const [now, setNow] = useState(() => new Date());
+  const [vinylMode, setVinylMode] = useState(false);
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
@@ -82,7 +87,6 @@ export function DeskMode({
 
   return (
     <div className="fixed inset-0 z-30 flex flex-col justify-between px-10 pb-8 pt-10 backdrop-blur-[2px]">
-      {/* Top Minimal Bar */}
       <div
         data-tauri-drag-region
         className="flex items-start justify-between pl-14"
@@ -94,6 +98,26 @@ export function DeskMode({
           >
             <Minimize2 className="h-3.5 w-3.5" />
             <span>Exit Desk Mode</span>
+          </button>
+          <button
+            onClick={() => setVinylMode((v) => !v)}
+            className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium backdrop-blur-xl transition ${
+              vinylMode
+                ? "border-white/40 bg-white text-black"
+                : "border-white/15 bg-black/25 text-white/80 hover:bg-white/20 hover:text-white"
+            }`}
+          >
+            {vinylMode ? (
+              <>
+                <ImageIcon className="h-3.5 w-3.5" />
+                <span>Cover Art</span>
+              </>
+            ) : (
+              <>
+                <Disc3 className="h-3.5 w-3.5" />
+                <span>Vinyl Mode</span>
+              </>
+            )}
           </button>
           {hasLyrics && (
             <button
@@ -109,7 +133,6 @@ export function DeskMode({
           )}
         </div>
 
-        {/* Minimal Ambient Clock */}
         <div className="text-right">
           <p className="text-4xl font-semibold tracking-tight tabular-nums text-white/90 drop-shadow-md">
             {timeStr}
@@ -120,7 +143,6 @@ export function DeskMode({
         </div>
       </div>
 
-      {/* Center Stage: Floating Artwork + Giant Kinetic Lyrics */}
       <div
         className={`mx-auto grid min-h-0 w-full max-w-6xl flex-1 items-center gap-12 py-4 ${
           hasLyrics || loadingLyrics
@@ -128,35 +150,51 @@ export function DeskMode({
             : "grid-cols-1"
         }`}
       >
-        {/* Left: Artwork & Floating Controls */}
         <div className="flex flex-col items-center text-center">
-          <div
-            className={`aspect-square w-72 overflow-hidden rounded-[32px] border border-white/20 bg-white/10 shadow-[0_36px_90px_rgba(0,0,0,0.6)] transition-transform duration-700 sm:w-80 ${
-              isPlaying ? "scale-100" : "scale-[0.93]"
-            }`}
-          >
-            {track?.art ? (
-              <img
-                src={track.art}
-                alt={track.title}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center">
-                <Disc3 className="h-24 w-24 text-white/30" />
-              </div>
-            )}
+          {vinylMode ? (
+            <VinylDisc
+              coverUrl={track?.art}
+              isPlaying={isPlaying}
+              size={290}
+              accent={accent}
+            />
+          ) : (
+            <div
+              className={`aspect-square w-72 overflow-hidden rounded-[32px] border border-white/20 bg-white/10 shadow-[0_36px_90px_rgba(0,0,0,0.6)] transition-transform duration-700 sm:w-80 ${
+                isPlaying ? "scale-100" : "scale-[0.93]"
+              }`}
+            >
+              {track?.art ? (
+                <img
+                  src={track.art}
+                  alt={track.title}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center">
+                  <Disc3 className="h-24 w-24 text-white/30" />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="mt-4 w-full max-w-[290px] opacity-85">
+            <AudioVisualizer
+              isPlaying={isPlaying}
+              accent={accent}
+              height={34}
+              bars={32}
+            />
           </div>
 
-          <h1 className="mt-7 max-w-sm truncate text-2xl font-bold tracking-tight text-white drop-shadow">
+          <h1 className="mt-3 max-w-sm truncate text-2xl font-bold tracking-tight text-white drop-shadow">
             {track?.title || "Wav Desk Mode"}
           </h1>
           <p className="mt-1 max-w-xs truncate text-sm text-white/65">
             {track?.artist || "Play any song to illuminate the canvas"}
           </p>
 
-          {/* Subtle Seek + Transport */}
-          <div className="mt-6 w-full max-w-xs opacity-70 transition-opacity hover:opacity-100">
+          <div className="mt-5 w-full max-w-xs opacity-75 transition-opacity hover:opacity-100">
             <input
               type="range"
               min={0}
@@ -198,7 +236,6 @@ export function DeskMode({
           </div>
         </div>
 
-        {/* Right: Giant Synced Lyrics */}
         {(hasLyrics || loadingLyrics) && (
           <div className="h-full max-h-[68vh] min-h-0 overflow-hidden">
             <LyricsPanel

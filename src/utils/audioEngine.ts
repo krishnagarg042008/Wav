@@ -1,30 +1,12 @@
 export const EQ_BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
 export const EQ_PRESETS: Record<string, { label: string; gains: number[] }> = {
-  flat: {
-    label: "Flat Studio",
-    gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  },
-  harman: {
-    label: "Harman IEM",
-    gains: [3.2, 2.4, 0.8, -0.8, -0.5, 0.4, 2.2, 2.8, 1.5, 0.5],
-  },
-  warm: {
-    label: "Warm Analog",
-    gains: [3.5, 3.0, 2.0, 1.0, 0.2, -0.6, -1.2, -1.5, -1.0, -0.5],
-  },
-  vocal: {
-    label: "Vocal Air",
-    gains: [-1.5, -1.0, -0.5, 0.5, 1.8, 3.2, 3.5, 2.2, 1.4, 1.0],
-  },
-  basshead: {
-    label: "Sub Basshead",
-    gains: [6.0, 5.2, 3.4, 1.2, -0.5, -0.5, 0.8, 1.4, 1.0, 0.4],
-  },
-  latenight: {
-    label: "Late Night",
-    gains: [2.8, 2.2, 1.0, 0.4, 0, 0.6, 0.2, -1.4, -2.4, -3.0],
-  },
+  flat: { label: "Flat Studio", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  harman: { label: "Harman IEM", gains: [3.2, 2.4, 0.8, -0.8, -0.5, 0.4, 2.2, 2.8, 1.5, 0.5] },
+  warm: { label: "Warm Analog", gains: [3.5, 3.0, 2.0, 1.0, 0.2, -0.6, -1.2, -1.5, -1.0, -0.5] },
+  vocal: { label: "Vocal Air", gains: [-1.5, -1.0, -0.5, 0.5, 1.8, 3.2, 3.5, 2.2, 1.4, 1.0] },
+  basshead: { label: "Sub Basshead", gains: [6.0, 5.2, 3.4, 1.2, -0.5, -0.5, 0.8, 1.4, 1.0, 0.4] },
+  latenight: { label: "Late Night", gains: [2.8, 2.2, 1.0, 0.4, 0, 0.6, 0.2, -1.4, -2.4, -3.0] },
 };
 
 export type ReverbPreset = "off" | "room" | "hall" | "cathedral";
@@ -37,6 +19,8 @@ class WavAudioEngine {
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
   private convolver: ConvolverNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private freqBuf: Uint8Array | null = null;
 
   private ambientGains: Partial<Record<AmbientKey, GainNode>> = {};
   private ambientStarted: Partial<Record<AmbientKey, boolean>> = {};
@@ -46,8 +30,7 @@ class WavAudioEngine {
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext || (window as any).webkitAudioContext;
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       this.ctx = new AudioCtx();
     }
     if (this.ctx.state === "suspended") {
@@ -93,21 +76,32 @@ class WavAudioEngine {
       this.dryGain = ctx.createGain();
       this.wetGain = ctx.createGain();
       this.convolver = ctx.createConvolver();
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 128;
+      this.analyser.smoothingTimeConstant = 0.78;
+      this.freqBuf = new Uint8Array(this.analyser.frequencyBinCount);
 
       this.dryGain.gain.value = 1;
       this.wetGain.gain.value = 0;
 
       chain.connect(this.dryGain);
-      this.dryGain.connect(ctx.destination);
+      this.dryGain.connect(this.analyser);
 
       chain.connect(this.convolver);
       this.convolver.connect(this.wetGain);
-      this.wetGain.connect(ctx.destination);
+      this.wetGain.connect(this.analyser);
 
+      this.analyser.connect(ctx.destination);
       this.setReverb(this.currentReverb);
     } catch {
-      // Element already connected during dev HMR
+      // Already connected during HMR
     }
+  }
+
+  public getFrequencyData(): Uint8Array | null {
+    if (!this.analyser || !this.freqBuf) return null;
+    this.analyser.getByteFrequencyData(this.freqBuf as Uint8Array<ArrayBuffer>);
+    return this.freqBuf;
   }
 
   public setBandGain(index: number, db: number) {
@@ -164,7 +158,6 @@ class WavAudioEngine {
     gain.connect(ctx.destination);
 
     if (key === "rain") {
-      // Soft stereo-feel filtered pink noise rain
       const len = rate * 4;
       const buf = ctx.createBuffer(2, len, rate);
       for (let ch = 0; ch < 2; ch++) {
@@ -185,21 +178,17 @@ class WavAudioEngine {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.loop = true;
-
       const lp = ctx.createBiquadFilter();
       lp.type = "lowpass";
       lp.frequency.value = 1800;
-
       const hp = ctx.createBiquadFilter();
       hp.type = "highpass";
       hp.frequency.value = 240;
-
       src.connect(lp);
       lp.connect(hp);
       hp.connect(gain);
       src.start();
     } else if (key === "vinyl") {
-      // Warm vinyl noise floor + realistic sparse dust crackles
       const len = rate * 5;
       const buf = ctx.createBuffer(2, len, rate);
       for (let ch = 0; ch < 2; ch++) {
@@ -218,21 +207,17 @@ class WavAudioEngine {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.loop = true;
-
       const hp = ctx.createBiquadFilter();
       hp.type = "highpass";
       hp.frequency.value = 380;
-
       const lp = ctx.createBiquadFilter();
       lp.type = "lowpass";
       lp.frequency.value = 5200;
-
       src.connect(hp);
       hp.connect(lp);
       lp.connect(gain);
       src.start();
     } else if (key === "cafe") {
-      // Deep warm coffee-shop room murmur
       const len = rate * 6;
       const buf = ctx.createBuffer(2, len, rate);
       for (let ch = 0; ch < 2; ch++) {
@@ -247,16 +232,13 @@ class WavAudioEngine {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.loop = true;
-
       const lp = ctx.createBiquadFilter();
       lp.type = "lowpass";
       lp.frequency.value = 460;
-
       const warmth = ctx.createBiquadFilter();
       warmth.type = "peaking";
       warmth.frequency.value = 210;
       warmth.gain.value = 5;
-
       src.connect(lp);
       lp.connect(warmth);
       warmth.connect(gain);
@@ -276,7 +258,6 @@ class WavAudioEngine {
     const node = this.ambientGains[key];
     if (ctx && node) {
       if (ctx.state === "suspended") ctx.resume().catch(() => {});
-      // Smooth exponential volume curve
       const maxGain = key === "vinyl" ? 0.55 : key === "cafe" ? 0.75 : 0.65;
       node.gain.setTargetAtTime(clamped * clamped * maxGain, ctx.currentTime, 0.08);
     }

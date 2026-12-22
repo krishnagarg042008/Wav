@@ -1,86 +1,78 @@
-# Wav
+<div align="center">
+  <img src="app-icon.png" alt="Wav Logo" width="110" />
+  <h1>Wav</h1>
+  <p><strong>A minimal, native desktop music player for macOS & Windows.</strong></p>
+  <p>Built with Tauri v2, Rust, and React — dynamic artwork backdrops, multi-source synced lyrics, lossless local playback, and real-time Jam Rooms.</p>
+</div>
 
-A standalone desktop music player for **macOS** and **Windows**, built with **Tauri v2**, **Rust**, and **React**.
+---
 
-## Download
+## What's New in v1.1.0
 
-Get the latest installer from [GitHub Releases](https://github.com/krishnagarg042008/wav/releases/latest):
+* **Native Media Keys & AirPods Controls** — Control playback from your keyboard, AirPods, macOS Control Center / Lock Screen, and Windows Media Overlay.
+* **Menu Bar / System Tray** — Live track status with Play/Pause, Next, Previous, and Dynamic Pill controls right from your top bar.
+* **Discord Rich Presence** — Live *"Listening to [Track] on Wav"* status with album artwork and synced progress bar.
+* **In-App Auto-Updater** — Automatic GitHub Release checks with one-click download and relaunch.
+* **Audio-Reactive Visualizer & Vinyl Mode** — Real-time FFT frequency bars and spinning vinyl platter with animated tonearm in Now Playing and Desk Mode.
+* **Local Music Folder Auto-Scanner** — Point Wav to `~/Music` or any folder to index FLAC, WAV, MP3, and M4A tracks with embedded cover art.
+* **Smart Offline Vault** — One-click offline track caching (via `yt-dlp`) with full 10-band EQ, Reverb, and live FFT visualizer support.
+* **Smooth Crossfade & Drag-and-Drop Queue** — Seamless track transitions, pointer drag reordering, Save Queue as Playlist, and instant Clear.
+* **Wav Jam Room (Listen Together)** — Share a short room code (`WAV-XXXX`) to listen in sync with friends across macOS and Windows with live room chat.
 
-| Platform | File | How to Install |
-| :--- | :--- | :--- |
-| **Windows (x64)** | `Wav_1.0.0_x64-setup.exe` or `.msi` | Run the installer and follow the setup steps |
-| **macOS (Apple Silicon)** | `Wav_1.0.0_aarch64.dmg` | Open the `.dmg` and drag **Wav** into **Applications** |
+---
 
-### First-Run Warning (Unsigned Open-Source App)
+## Core Features
 
-Since this app is not signed with a paid developer certificate, your OS may show a security prompt on the first launch:
+* **YouTube Music + Local Lossless Audio** — Stream directly or play local FLAC/WAV/MP3 files.
+* **5-Source Synced Lyrics Engine** — Word/line synced lyrics (LRCLIB, YT Music, KuGou, NetEase) with Hindi translation, Hinglish transliteration, and manual sync picker.
+* **Playlist Importer** — Import public playlists from YouTube Music, Spotify, and Apple Music.
+* **Audio Lab** — 10-band parametric EQ presets, Convolution Reverb (Room, Hall, Cathedral), and layered ambient soundscapes (Rain, Vinyl, Cafe).
+* **Dynamic Pill & Desk Mode** — Floating always-on-top mini pill (`P`) and full-screen ambient clock canvas (`D`).
+* **Poster Studio & Wrapped** — Export lyric posters as PNGs and track personal listening stats.
 
-* **Windows:** Click **More info** -> **Run anyway** on the SmartScreen popup.
-* **macOS:** Open Terminal and run this command once:
-  ```bash
-  xattr -cr /Applications/Wav.app
+---
 
+## Download & Install
 
+Grab the latest installers from [**GitHub Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
 
-node << 'EOF'
-const fs = require("fs");
-const T = String.fromCharCode(96).repeat(3);
-const B = String.fromCharCode(96);
+### macOS (Apple Silicon) — Recommended 1-Line Install
+Because Wav is free and open-source (not Apple-notarized), macOS Gatekeeper flags browser-downloaded `.dmg` files as "damaged". Run this single command in Terminal to install cleanly with zero warnings:
 
-const readme = `# Wav
+```bash
+DMG_URL=$(curl -fsSL https://api.github.com/repos/krishnagarg042008/wav/releases/latest | grep -o 'https://[^"]*\.dmg' | head -n 1) && curl -fsSL -o /tmp/Wav.dmg "$DMG_URL" && hdiutil attach /tmp/Wav.dmg -nobrowse -quiet -mountpoint /tmp/wav-mnt && rm -rf /Applications/Wav.app && cp -R /tmp/wav-mnt/Wav.app /Applications/ && hdiutil detach /tmp/wav-mnt -quiet && xattr -cr /Applications/Wav.app && rm -f /tmp/Wav.dmg && open -a Wav
+```
 
-A standalone desktop music player for **macOS** and **Windows**, built with **Tauri v2**, **Rust**, and **React**.
+<details>
+<summary>Already downloaded the <code>.dmg</code> manually?</summary>
 
-## Download
+1. Drag **Wav.app** into your **Applications** folder.
+2. Run once in Terminal:
+   ```bash
+   xattr -cr /Applications/Wav.app
+   ```
+3. Open **Wav** normally.
+</details>
 
-Get the latest installer from [GitHub Releases](https://github.com/krishnagarg042008/wav/releases/latest):
+### Windows (x64)
+1. Download `Wav_1.1.0_x64-setup.exe` (or `.msi`) from [**Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
+2. Run the installer (if Windows SmartScreen appears, click **More info → Run anyway**).
 
-| Platform | File | How to Install |
-| :--- | :--- | :--- |
-| **Windows (x64)** | ${B}Wav_1.0.0_x64-setup.exe${B} or ${B}.msi${B} | Run the installer and follow the setup steps |
-| **macOS (Apple Silicon)** | ${B}Wav_1.0.0_aarch64.dmg${B} | Open the ${B}.dmg${B} and drag **Wav** into **Applications** |
+---
 
-### First-Run Warning (Unsigned Open-Source App)
+## Optional: Enable 1-Click Offline Caching
 
-Since this app is not signed with a paid developer certificate, your OS may show a security prompt on the first launch:
+Wav automatically detects `yt-dlp` to power the **Save Offline** button:
+* **macOS:** `brew install yt-dlp`
+* **Windows:** `winget install yt-dlp.yt-dlp`
 
-* **Windows:** Click **More info** -> **Run anyway** on the SmartScreen popup.
-* **macOS:** Open Terminal and run this command once:
-  ${T}bash
-  xattr -cr /Applications/Wav.app
-  ${T}
-
-## Key Features
-
-* **YouTube Music + Local Lossless:** Stream YouTube Music art tracks (via an internal local audio bridge) or play local FLAC, WAV, MP3, M4A, and OGG files.
-* **Live Search & Queue Controls:** Instant search recommendations, recent searches, **Play Next**, and automatic Up Next radio.
-* **5-Source Synced Lyrics:** Fetches lyrics from LRCLIB, YouTube Music, KuGou, NetEase, and Lyrics.ovh with 60fps liquid highlight, manual sync offset (±0.25s), and a **Fix** picker that saves your preferred match.
-* **Hinglish & Hindi Lyrics:** One-click switch between **Original**, **Hinglish**, and **Hindi** translations.
-* **Playlists & Universal Importer:** Create local playlists or import public playlists from **Spotify**, **Apple Music**, and **YouTube Music**.
-* **Desk Mode & Dynamic Pill:** Press ${B}D${B} for full-screen Desk Mode, ${B}P${B} for the always-on-top floating Dynamic Pill, or export lyric cards via **Lyric Poster Studio**.
-* **Audio Lab & Wrapped:** 10-band EQ presets, reverb, procedural ambient sounds (Rain, Vinyl, Cafe), A-B chorus looping, timestamped bookmarks, and private on-device listening stats.
+---
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 | :--- | :--- |
-| ${B}Space${B} | Play / Pause |
-| ${B}D${B} | Toggle Desk Mode |
-| ${B}P${B} | Toggle Floating Dynamic Pill |
-
-## Run Locally (Developers)
-
-${T}bash
-npm install
-npm run tauri dev
-${T}
-
-To build a standalone installer locally:
-
-${T}bash
-npm run tauri build
-${T}
-`;
-
-fs.writeFileSync("README.md", readme);
-console.log("README.md created successfully!");
+| `Space` | Play / Pause |
+| `D` | Toggle Desk Mode |
+| `P` | Toggle Floating Dynamic Pill |
+| `Esc` | Exit Desk Mode |

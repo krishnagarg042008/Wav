@@ -37,6 +37,14 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  Check,
+  Download,
+  GripVertical,
+  HardDrive,
+  Save,
+  Settings,
+  Sparkles,
+  Users,
   Waves,
   X,
 } from "lucide-react";
@@ -48,6 +56,15 @@ import { PosterStudioModal } from "./components/PosterStudioModal";
 import { AudioLabPanel } from "./components/AudioLabPanel";
 import { WrappedPanel } from "./components/WrappedPanel";
 import { PlaylistsPanel } from "./components/PlaylistsPanel";
+import { AudioVisualizer, VinylDisc } from "./components/AudioVisualizer";
+import {
+  LocalLibraryPanel,
+  OfflineTrackEntry,
+  ScannedLocalTrack,
+} from "./components/LocalLibraryPanel";
+import { JamChatMessage, JamRoomPanel } from "./components/JamRoomPanel";
+import { SettingsModal, UpdateInfo } from "./components/SettingsModal";
+// WAV_V110_WIRED
 import {
   DEFAULT_PALETTE,
   ExtractedPalette,
@@ -206,7 +223,7 @@ function fromPlaylistTrack(t: PlaylistTrack): Track {
 
 export default function App() {
   const [view, setView] = useState<
-    "home" | "search" | "playlists" | "player" | "audiolab" | "wrapped"
+    "home" | "search" | "playlists" | "library" | "jam" | "player" | "audiolab" | "wrapped"
   >("home");
   const [playerSideTab, setPlayerSideTab] = useState<"lyrics" | "queue">(
     "lyrics"
@@ -214,6 +231,36 @@ export default function App() {
   const [deskMode, setDeskMode] = useState(false);
   const [pillOpen, setPillOpen] = useState(false);
   const [posterLines, setPosterLines] = useState<string[] | null>(null);
+  const [vinylMode, setVinylMode] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+
+  const [discordEnabled, setDiscordEnabled] = useState<boolean>(() => {
+    try { return localStorage.getItem("wav_discord_enabled_v1") === "1"; } catch { return false; }
+  });
+  const [discordClientId, setDiscordClientId] = useState<string>(() => {
+    try { return localStorage.getItem("wav_discord_client_id_v1") || ""; } catch { return ""; }
+  });
+  const [crossfadeEnabled, setCrossfadeEnabled] = useState<boolean>(() => {
+    try { const v = localStorage.getItem("wav_crossfade_enabled_v1"); return v === null ? true : v === "1"; } catch { return true; }
+  });
+  const [crossfadeSec, setCrossfadeSec] = useState<number>(() => {
+    try { return Number(localStorage.getItem("wav_crossfade_sec_v1")) || 4; } catch { return 4; }
+  });
+
+  const [offlineTracks, setOfflineTracks] = useState<OfflineTrackEntry[]>([]);
+  const [cachingYtId, setCachingYtId] = useState<string | null>(null);
+  const [dragQueueIdx, setDragQueueIdx] = useState<number | null>(null);
+  const [dragOverQueueIdx, setDragOverQueueIdx] = useState<number | null>(null);
+  const suppressQueueClickRef = useRef(false);
+
+  const [jamRoomCode, setJamRoomCode] = useState<string | null>(null);
+  const [jamRole, setJamRole] = useState<"host" | "guest" | null>(null);
+  const [jamUserName, setJamUserName] = useState<string>(() => {
+    try { return localStorage.getItem("wav_jam_name_v1") || "Listener"; } catch { return "Listener"; }
+  });
+  const [jamPeers, setJamPeers] = useState<string[]>([]);
+  const [jamMessages, setJamMessages] = useState<JamChatMessage[]>([]);
 
   const [query, setQuery] = useState("");
   const [sugOpen, setSugOpen] = useState(false);
@@ -288,8 +335,41 @@ export default function App() {
     b: null,
   });
 
+  const offlineTracksRef = useRef<OfflineTrackEntry[]>([]);
+  offlineTracksRef.current = offlineTracks;
+  const setPlaybackRef = useRef<(play: boolean) => void>(() => {});
+  const handleSeekRef = useRef<(sec: number) => void>(() => {});
+  const handleTogglePillRef = useRef<() => void>(() => {});
+  const crossfadeLockRef = useRef<string | null>(null);
+  const jamEventSourceRef = useRef<EventSource | null>(null);
+  const jamClientIdRef = useRef<string>("wav-" + Math.random().toString(36).slice(2, 9));
+  const jamStateRef = useRef<{
+    code: string | null;
+    role: "host" | "guest" | null;
+    userName: string;
+    track: Track | null;
+    time: number;
+    playing: boolean;
+  }>({ code: null, role: null, userName: "Listener", track: null, time: 0, playing: false });
+
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] ?? null : null;
-  activeSourceRef.current = currentTrack?.source ?? null;
+  const activeOffline =
+    currentTrack?.source === "ytmusic" && currentTrack.ytId
+      ? offlineTracks.find((o) => o.yt_id === currentTrack.ytId) ?? null
+      : null;
+  const usesLocalAudio = Boolean(
+    currentTrack &&
+      ((currentTrack.source === "local" && currentTrack.localUrl) || activeOffline)
+  );
+  activeSourceRef.current = usesLocalAudio ? "local" : currentTrack?.source ?? null;
+  jamStateRef.current = {
+    code: jamRoomCode,
+    role: jamRole,
+    userName: jamUserName,
+    track: currentTrack,
+    time: currentTime,
+    playing: isPlaying,
+  };
   effVolRef.current = muted ? 0 : volume;
 
   const sendToYtBridge = (payload: {
@@ -423,14 +503,24 @@ export default function App() {
     );
     setWrapped(loadWrapped());
 
-    if (currentTrack.source === "local" && currentTrack.localUrl) {
+    const offlineHit =
+      currentTrack.source === "ytmusic" && currentTrack.ytId
+        ? offlineTracksRef.current.find((o) => o.yt_id === currentTrack.ytId)
+        : undefined;
+    const localStreamUrl =
+      currentTrack.source === "local"
+        ? currentTrack.localUrl
+        : offlineHit?.stream_url;
+
+    crossfadeLockRef.current = null;
+    if (localStreamUrl) {
       if (ytReadyRef.current) sendToYtBridge({ cmd: "pause" });
       const audio = audioRef.current;
       if (audio) {
         audioEngine.attachLocalAudio(audio);
         audioEngine.resume();
-        audio.src = currentTrack.localUrl;
-        audio.volume = muted ? 0 : volume / 100;
+        audio.src = localStreamUrl;
+        audio.volume = muted ? 0 : (crossfadeEnabled ? Math.min(0.25, volume / 100) : volume / 100);
         audio.play().catch(() => {});
         setIsPlaying(true);
       }
@@ -552,12 +642,29 @@ export default function App() {
     }
   }, [volume, muted]);
 
+  const setPlaybackExplicit = (shouldPlay: boolean) => {
+    if (!currentTrack) return;
+    audioEngine.resume();
+    if (usesLocalAudio && audioRef.current) {
+      if (shouldPlay) {
+        audioRef.current.play().catch(() => {});
+        setIsPlaying(true);
+      } else {
+        audioRef.current.pause();
+        setIsPlaying(false);
+      }
+    } else if (ytReadyRef.current) {
+      sendToYtBridge({ cmd: shouldPlay ? "play" : "pause" });
+      setIsPlaying(shouldPlay);
+    }
+  };
+
   const togglePlay = () => {
     if (!currentTrack) return;
     audioEngine.resume();
-    if (currentTrack.source === "local" && audioRef.current) {
+    if (usesLocalAudio && audioRef.current) {
       if (audioRef.current.paused) {
-        audioRef.current.play();
+        audioRef.current.play().catch(() => {});
         setIsPlaying(true);
       } else {
         audioRef.current.pause();
@@ -586,20 +693,488 @@ export default function App() {
     playNextRef.current = playNext;
     playPrevRef.current = playPrev;
     togglePlayRef.current = togglePlay;
+    setPlaybackRef.current = setPlaybackExplicit;
+    handleSeekRef.current = handleSeek;
+    handleTogglePillRef.current = handleTogglePill;
   });
 
+  // Persist native settings
+  useEffect(() => {
+    try {
+      localStorage.setItem("wav_discord_enabled_v1", discordEnabled ? "1" : "0");
+      localStorage.setItem("wav_discord_client_id_v1", discordClientId);
+      localStorage.setItem("wav_crossfade_enabled_v1", crossfadeEnabled ? "1" : "0");
+      localStorage.setItem("wav_crossfade_sec_v1", String(crossfadeSec));
+      localStorage.setItem("wav_jam_name_v1", jamUserName);
+    } catch {}
+  }, [discordEnabled, discordClientId, crossfadeEnabled, crossfadeSec, jamUserName]);
+
+  // Startup: load offline cache + silent update check
+  const refreshOfflineTracks = () => {
+    invoke<OfflineTrackEntry[]>("list_offline_tracks")
+      .then(setOfflineTracks)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshOfflineTracks();
+    invoke<UpdateInfo>("check_for_update")
+      .then((info) => setUpdateInfo(info))
+      .catch(() => {});
+  }, []);
+
+  // OS Media Keys + AirPods + Tray listeners
   useEffect(() => {
     const unlistenCtrl = listen<string>("dhwave-control", (e) => {
       if (e.payload === "toggle") togglePlayRef.current();
+      else if (e.payload === "play") setPlaybackRef.current(true);
+      else if (e.payload === "pause") setPlaybackRef.current(false);
       else if (e.payload === "next") playNextRef.current();
       else if (e.payload === "prev") playPrevRef.current();
     });
     const unlistenVis = listen<boolean>("dhwave-pill-visibility", (e) => {
       setPillOpen(Boolean(e.payload));
     });
+    const unlistenSeek = listen<number>("wav-media-seek", (e) => {
+      if (typeof e.payload === "number" && isFinite(e.payload)) {
+        handleSeekRef.current(e.payload);
+      }
+    });
+    const unlistenTray = listen<string>("wav-tray-action", (e) => {
+      if (e.payload === "toggle-pill") handleTogglePillRef.current();
+    });
     return () => {
       unlistenCtrl.then((fn) => fn()).catch(() => {});
       unlistenVis.then((fn) => fn()).catch(() => {});
+      unlistenSeek.then((fn) => fn()).catch(() => {});
+      unlistenTray.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
+  // Sync OS Control Center / Lock Screen / Menu Bar Tray
+  useEffect(() => {
+    invoke("update_os_media", {
+      payload: {
+        title: currentTrack?.title || "",
+        artist: currentTrack?.artist || "",
+        album: currentTrack?.album || "Wav",
+        cover_url: currentTrack?.thumbnail || null,
+        duration: duration || 0,
+        position: currentTime || 0,
+        is_playing: isPlaying,
+      },
+    }).catch(() => {});
+  }, [currentTrack?.uid, isPlaying, Math.floor(duration), Math.floor(currentTime / 4)]);
+
+  // Sync Discord Rich Presence
+  useEffect(() => {
+    if (!discordEnabled || !discordClientId.trim() || !currentTrack) {
+      invoke("clear_discord_rpc").catch(() => {});
+      return;
+    }
+    invoke("update_discord_rpc", {
+      payload: {
+        client_id: discordClientId.trim(),
+        enabled: discordEnabled,
+        title: currentTrack.title,
+        artist: currentTrack.artist,
+        album: currentTrack.album || "Wav Desktop Player",
+        cover_url: currentTrack.thumbnail || null,
+        duration: duration || 0,
+        position: currentTime || 0,
+        is_playing: isPlaying,
+      },
+    }).catch(() => {});
+  }, [discordEnabled, discordClientId, currentTrack?.uid, isPlaying, Math.floor(duration), Math.floor(currentTime / 10)]);
+
+  // Smooth Crossfade (fade-in + fade-out + seamless auto-advance)
+  useEffect(() => {
+    if (!crossfadeEnabled || !currentTrack || !isPlaying || muted) return;
+    const baseVol = volume;
+    if (baseVol <= 0) return;
+
+    const fadeInDur = Math.min(crossfadeSec, 2.5);
+    const remaining = duration > 0 ? duration - currentTime : 999;
+
+    let factor = 1;
+    if (currentTime < fadeInDur && duration > fadeInDur + 3) {
+      factor = 0.2 + 0.8 * Math.max(0, currentTime / fadeInDur);
+    } else if (
+      queue.length > 1 &&
+      loopA === null &&
+      duration > crossfadeSec + 6 &&
+      remaining <= crossfadeSec &&
+      remaining > 0
+    ) {
+      factor = Math.max(0.08, remaining / crossfadeSec);
+      if (remaining <= 0.65 && crossfadeLockRef.current !== currentTrack.uid) {
+        crossfadeLockRef.current = currentTrack.uid;
+        playNextRef.current();
+      }
+    }
+
+    const scaled = Math.round(baseVol * factor);
+    if (usesLocalAudio && audioRef.current) {
+      audioRef.current.volume = Math.max(0, Math.min(1, scaled / 100));
+    } else if (ytReadyRef.current) {
+      sendToYtBridge({ cmd: "volume", volume: scaled });
+    }
+  }, [currentTime, duration, isPlaying, crossfadeEnabled, crossfadeSec, volume, muted, queue.length, loopA, currentTrack?.uid, usesLocalAudio]);
+
+  // Offline Cache handlers
+  const handleCacheTrackOffline = async (track: Track) => {
+    if (track.source !== "ytmusic" || !track.ytId) return;
+    if (offlineTracks.some((o) => o.yt_id === track.ytId)) {
+      showToast("Already saved in Offline Vault!");
+      return;
+    }
+    setCachingYtId(track.ytId);
+    showToast("Caching offline audio...");
+    try {
+      const saved = await invoke<OfflineTrackEntry>("cache_track_offline", {
+        ytId: track.ytId,
+        title: track.title,
+        artist: track.artist,
+        album: track.album || "",
+        durationText: track.durationText || "",
+        thumbnail: track.thumbnail || null,
+      });
+      setOfflineTracks((prev) => [saved, ...prev.filter((x) => x.yt_id !== saved.yt_id)]);
+      showToast(`Saved offline (${saved.size_mb.toFixed(1)} MB)!`);
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setCachingYtId(null);
+    }
+  };
+
+  const handleRemoveOfflineTrack = async (ytId: string) => {
+    try {
+      await invoke("remove_offline_track", { ytId });
+      setOfflineTracks((prev) => prev.filter((x) => x.yt_id !== ytId));
+      showToast("Removed from Offline Vault");
+    } catch (e) {
+      showToast("Remove failed: " + String(e));
+    }
+  };
+
+  const handlePlayLocalScannedList = (list: ScannedLocalTrack[], startIdx: number) => {
+    const mapped: Track[] = list.map((t) => ({
+      uid: `loc-${t.path}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      source: "local",
+      localUrl: t.stream_url,
+      format: t.format,
+      title: t.title,
+      artist: t.artist,
+      album: t.album,
+      durationText: t.duration_text,
+      thumbnail: t.cover_data_url || undefined,
+      dataThumbnail: t.cover_data_url || undefined,
+    }));
+    setQueue(mapped);
+    setCurrentIndex(startIdx);
+    setView("player");
+  };
+
+  const handlePlayOfflineList = (list: OfflineTrackEntry[], startIdx: number) => {
+    const mapped: Track[] = list.map((t) => ({
+      uid: `off-${t.yt_id}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      source: "local",
+      ytId: t.yt_id,
+      localUrl: t.stream_url,
+      format: "OFFLINE",
+      title: t.title,
+      artist: t.artist,
+      album: t.album,
+      durationText: t.duration_text,
+      thumbnail: t.thumbnail || undefined,
+    }));
+    setQueue(mapped);
+    setCurrentIndex(startIdx);
+    setView("player");
+  };
+
+  const handlePlayNextLocalScanned = (t: ScannedLocalTrack) => {
+    playTrackNextInQueue({
+      uid: `loc-${t.path}-${Date.now()}`,
+      source: "local",
+      localUrl: t.stream_url,
+      format: t.format,
+      title: t.title,
+      artist: t.artist,
+      album: t.album,
+      durationText: t.duration_text,
+      thumbnail: t.cover_data_url || undefined,
+      dataThumbnail: t.cover_data_url || undefined,
+    });
+  };
+
+  // Native Pointer Drag-and-Drop Queue Reordering (100% Tauri macOS/Windows safe)
+  const startQueuePointerDrag = (
+    e: { button: number; clientY: number; target: EventTarget | null },
+    fromIdx: number
+  ) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest("button")) return;
+
+    const startY = e.clientY;
+    let dragging = false;
+    let targetIdx = fromIdx;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!dragging && Math.abs(ev.clientY - startY) < 6) return;
+      if (!dragging) {
+        dragging = true;
+        suppressQueueClickRef.current = true;
+        setDragQueueIdx(fromIdx);
+        setDragOverQueueIdx(fromIdx);
+        document.body.style.userSelect = "none";
+      }
+
+      const nodes = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-wav-queue-idx]")
+      );
+      if (nodes.length === 0) return;
+
+      let hit = targetIdx;
+      const firstRect = nodes[0].getBoundingClientRect();
+      const lastRect = nodes[nodes.length - 1].getBoundingClientRect();
+
+      if (ev.clientY < firstRect.top) {
+        hit = Number(nodes[0].dataset.wavQueueIdx);
+      } else if (ev.clientY > lastRect.bottom) {
+        hit = Number(nodes[nodes.length - 1].dataset.wavQueueIdx);
+      } else {
+        for (const el of nodes) {
+          const r = el.getBoundingClientRect();
+          if (ev.clientY >= r.top && ev.clientY <= r.bottom) {
+            hit = Number(el.dataset.wavQueueIdx);
+            break;
+          }
+        }
+      }
+
+      if (!Number.isNaN(hit) && hit !== targetIdx) {
+        targetIdx = hit;
+        setDragOverQueueIdx(hit);
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.style.userSelect = "";
+
+      if (dragging) {
+        const finalTo = targetIdx;
+        if (finalTo !== fromIdx) {
+          setQueue((prev) => {
+            if (
+              fromIdx < 0 ||
+              fromIdx >= prev.length ||
+              finalTo < 0 ||
+              finalTo >= prev.length
+            ) {
+              return prev;
+            }
+            const next = [...prev];
+            const [moved] = next.splice(fromIdx, 1);
+            next.splice(finalTo, 0, moved);
+            return next;
+          });
+          setCurrentIndex((cur) => {
+            if (cur === fromIdx) return finalTo;
+            if (fromIdx < cur && finalTo >= cur) return cur - 1;
+            if (fromIdx > cur && finalTo <= cur) return cur + 1;
+            return cur;
+          });
+        }
+        setDragQueueIdx(null);
+        setDragOverQueueIdx(null);
+        window.setTimeout(() => {
+          suppressQueueClickRef.current = false;
+        }, 80);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const handleClearQueue = () => {
+    if (currentTrack) {
+      setQueue([currentTrack]);
+      setCurrentIndex(0);
+      showToast("Cleared upcoming queue");
+    } else {
+      setQueue([]);
+      setCurrentIndex(-1);
+    }
+  };
+
+  const handleSaveQueueAsPlaylist = () => {
+    if (queue.length === 0) return;
+    const name = `Queue · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    const created: any = createPlaylist(name);
+    const listAfter = loadPlaylists();
+    const targetId = Array.isArray(created)
+      ? created[0]?.id
+      : created?.id || listAfter[0]?.id;
+    if (targetId) {
+      for (const t of queue) {
+        addTrackToPlaylist(targetId, toPlaylistTrack(t));
+      }
+    }
+    setPlaylists(loadPlaylists());
+    showToast(`Saved ${queue.length} songs to "${name}"`);
+  };
+
+  // Real-Time Jam Room (Listen Together via HTTPS SSE relay)
+  const publishJamEvent = async (code: string, data: Record<string, any>) => {
+    try {
+      await fetch(`https://ntfy.sh/wav_jam_${code.toLowerCase().replace(/[^a-z0-9_-]/g, "")}`, {
+        method: "POST",
+        body: JSON.stringify({ ...data, clientId: jamClientIdRef.current }),
+      });
+    } catch {}
+  };
+
+  const broadcastHostSync = (overrideCode?: string) => {
+    const st = jamStateRef.current;
+    const code = overrideCode || st.code;
+    if (!code || !st.track || st.track.source !== "ytmusic" || !st.track.ytId) return;
+    publishJamEvent(code, {
+      type: "sync",
+      sender: st.userName || "Host",
+      track: {
+        ytId: st.track.ytId,
+        title: st.track.title,
+        artist: st.track.artist,
+        album: st.track.album || "",
+        durationText: st.track.durationText || "",
+        thumbnail: st.track.thumbnail || "",
+      },
+      isPlaying: st.playing,
+      time: st.time,
+      sentAt: Date.now(),
+    });
+  };
+
+  const connectJamRoom = (code: string, role: "host" | "guest") => {
+    if (jamEventSourceRef.current) {
+      jamEventSourceRef.current.close();
+      jamEventSourceRef.current = null;
+    }
+    const clean = code.toUpperCase().trim();
+    const topic = `wav_jam_${clean.toLowerCase().replace(/[^a-z0-9_-]/g, "")}`;
+    setJamRoomCode(clean);
+    setJamRole(role);
+    setJamPeers([]);
+    setJamMessages([]);
+
+    const es = new EventSource(`https://ntfy.sh/${topic}/sse`);
+    jamEventSourceRef.current = es;
+
+    es.onmessage = (ev) => {
+      try {
+        const envelope = JSON.parse(ev.data);
+        if (envelope.event !== "message" || !envelope.message) return;
+        const msg = JSON.parse(envelope.message);
+        if (!msg || msg.clientId === jamClientIdRef.current) return;
+
+        if (msg.type === "join") {
+          setJamPeers((p) => (p.includes(msg.sender) ? p : [...p, msg.sender]));
+          setJamMessages((m) => [
+            ...m.slice(-40),
+            { id: String(Date.now() + Math.random()), sender: "System", text: `${msg.sender} joined the Jam Room`, ts: Date.now() },
+          ]);
+          if (jamStateRef.current.role === "host") {
+            broadcastHostSync(clean);
+          }
+        } else if (msg.type === "chat") {
+          setJamPeers((p) => (p.includes(msg.sender) ? p : [...p, msg.sender]));
+          setJamMessages((m) => [
+            ...m.slice(-40),
+            { id: String(Date.now() + Math.random()), sender: msg.sender, text: msg.text, ts: Date.now() },
+          ]);
+        } else if (msg.type === "sync" && jamStateRef.current.role === "guest" && msg.track?.ytId) {
+          setJamPeers((p) => (p.includes(msg.sender) ? p : [...p, msg.sender]));
+          const lag = msg.isPlaying ? Math.max(0, (Date.now() - (msg.sentAt || Date.now())) / 1000) : 0;
+          const targetSec = (Number(msg.time) || 0) + lag;
+          const cur = jamStateRef.current.track;
+
+          if (!cur || cur.ytId !== msg.track.ytId) {
+            const syncedTrack: Track = {
+              uid: `jam-${msg.track.ytId}-${Date.now()}`,
+              source: "ytmusic",
+              ytId: msg.track.ytId,
+              title: msg.track.title,
+              artist: msg.track.artist,
+              album: msg.track.album,
+              durationText: msg.track.durationText,
+              thumbnail: msg.track.thumbnail,
+            };
+            setQueue([syncedTrack]);
+            setCurrentIndex(0);
+            setTimeout(() => {
+              handleSeekRef.current(targetSec);
+              if (!msg.isPlaying) setPlaybackRef.current(false);
+            }, 1300);
+          } else {
+            if (Math.abs(jamStateRef.current.time - targetSec) > 1.8) {
+              handleSeekRef.current(targetSec);
+            }
+            setPlaybackRef.current(Boolean(msg.isPlaying));
+          }
+        }
+      } catch {}
+    };
+
+    publishJamEvent(clean, { type: "join", sender: jamUserName || "Listener" });
+    showToast(role === "host" ? `Jam Room ${clean} live!` : `Joined Jam Room ${clean}!`);
+  };
+
+  const handleCreateJamRoom = () => {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let suffix = "";
+    for (let i = 0; i < 4; i++) suffix += chars[Math.floor(Math.random() * chars.length)];
+    connectJamRoom(`WAV-${suffix}`, "host");
+  };
+
+  const handleLeaveJamRoom = () => {
+    if (jamEventSourceRef.current) {
+      jamEventSourceRef.current.close();
+      jamEventSourceRef.current = null;
+    }
+    setJamRoomCode(null);
+    setJamRole(null);
+    setJamPeers([]);
+    showToast("Left Jam Room");
+  };
+
+  const handleSendJamChat = (text: string) => {
+    if (!jamRoomCode) return;
+    const sender = jamUserName || "You";
+    setJamMessages((m) => [
+      ...m.slice(-40),
+      { id: String(Date.now()), sender, text, ts: Date.now() },
+    ]);
+    publishJamEvent(jamRoomCode, { type: "chat", sender, text });
+  };
+
+  // Auto-broadcast when host switches track or toggles play/pause
+  useEffect(() => {
+    if (jamRole === "host" && jamRoomCode && currentTrack?.ytId) {
+      const id = setTimeout(() => broadcastHostSync(), 450);
+      return () => clearTimeout(id);
+    }
+  }, [jamRole, jamRoomCode, currentTrack?.uid, isPlaying]);
+
+  useEffect(() => {
+    return () => {
+      if (jamEventSourceRef.current) jamEventSourceRef.current.close();
     };
   }, []);
 
@@ -660,7 +1235,7 @@ export default function App() {
   const handleSeek = (sec: number) => {
     setCurrentTime(sec);
     if (!currentTrack) return;
-    if (currentTrack.source === "local" && audioRef.current) {
+    if (usesLocalAudio && audioRef.current) {
       audioRef.current.currentTime = sec;
     } else if (ytReadyRef.current) {
       sendToYtBridge({ cmd: "seek", time: sec });
@@ -1032,6 +1607,7 @@ export default function App() {
       />
 
       <audio
+        crossOrigin="anonymous"
         ref={audioRef}
         onTimeUpdate={(e) => {
           const ct = e.currentTarget.currentTime;
@@ -1057,8 +1633,24 @@ export default function App() {
         className="hidden"
       />
 
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        discordEnabled={discordEnabled}
+        setDiscordEnabled={setDiscordEnabled}
+        discordClientId={discordClientId}
+        setDiscordClientId={setDiscordClientId}
+        crossfadeEnabled={crossfadeEnabled}
+        setCrossfadeEnabled={setCrossfadeEnabled}
+        crossfadeSec={crossfadeSec}
+        setCrossfadeSec={setCrossfadeSec}
+        updateInfo={updateInfo}
+        onUpdateInfo={setUpdateInfo}
+        onToast={showToast}
+      />
+
       {deskMode && (
-        <DeskMode
+        <DeskMode accent={palette.colors[0] || [120, 185, 255]}
           track={
             currentTrack
               ? {
@@ -1389,6 +1981,25 @@ export default function App() {
               <FolderPlus className="h-3.5 w-3.5" />
               <span>Local FLAC</span>
             </button>
+            {updateInfo?.has_update && (
+              <button
+                onClick={() => setSettingsOpen(true)}
+                className="flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-200 backdrop-blur-xl transition hover:bg-emerald-500/30"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>v{updateInfo.latest_version}</span>
+              </button>
+            )}
+            <button
+              onClick={() => setSettingsOpen(true)}
+              title="Settings, Discord RPC, Crossfade & Updates"
+              className="relative flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/[0.08] text-white/85 backdrop-blur-xl transition hover:bg-white/20"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              {updateInfo?.has_update && (
+                <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-emerald-400" />
+              )}
+            </button>
           </div>
         </header>
 
@@ -1456,6 +2067,42 @@ export default function App() {
                 style={{ animationDuration: "6s" }}
               />
               <span>Now Playing</span>
+            </button>
+
+            <button
+              onClick={() => setView("library")}
+              className={`flex items-center justify-between rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "library"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <HardDrive className="h-4 w-4" />
+                <span>Library</span>
+              </span>
+              {offlineTracks.length > 0 && (
+                <span className="text-[11px] text-emerald-300/80">
+                  {offlineTracks.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() => setView("jam")}
+              className={`flex items-center justify-between rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
+                view === "jam"
+                  ? "bg-white/18 text-white shadow-sm"
+                  : "text-white/65 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Users className="h-4 w-4" />
+                <span>Jam Room</span>
+              </span>
+              {jamRoomCode && (
+                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+              )}
             </button>
 
             <div className="my-1.5 border-t border-white/10" />
@@ -1721,12 +2368,48 @@ export default function App() {
                 activePreset={activePreset}
                 reverb={reverb}
                 ambient={ambient}
-                isLocalTrack={currentTrack?.source === "local"}
+                isLocalTrack={usesLocalAudio}
                 onSelectPreset={handleSelectPreset}
                 onChangeBand={handleChangeBand}
                 onChangeReverb={handleChangeReverb}
                 onChangeAmbient={handleChangeAmbient}
               />
+            )}
+
+            {view === "library" && (
+              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+                <LocalLibraryPanel
+                  offlineTracks={offlineTracks}
+                  onRefreshOffline={refreshOfflineTracks}
+                  onRemoveOffline={handleRemoveOfflineTrack}
+                  onPlayLocalList={handlePlayLocalScannedList}
+                  onPlayOfflineList={handlePlayOfflineList}
+                  onPlayNextLocal={handlePlayNextLocalScanned}
+                  onToast={showToast}
+                />
+              </section>
+            )}
+
+            {view === "jam" && (
+              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+                <JamRoomPanel
+                  roomCode={jamRoomCode}
+                  role={jamRole}
+                  userName={jamUserName}
+                  setUserName={setJamUserName}
+                  peers={jamPeers}
+                  messages={jamMessages}
+                  currentTrackTitle={currentTrack?.title}
+                  onCreateRoom={handleCreateJamRoom}
+                  onJoinRoom={(code) => connectJamRoom(code, "guest")}
+                  onLeaveRoom={handleLeaveJamRoom}
+                  onSendChat={handleSendJamChat}
+                  onForceSync={() => {
+                    broadcastHostSync();
+                    showToast("Synced room playback!");
+                  }}
+                />
+              </section>
             )}
 
             {view === "wrapped" && (
@@ -1743,26 +2426,60 @@ export default function App() {
             {view === "player" && (
               <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[1fr_390px]">
                 <section className="flex min-h-0 flex-col items-center justify-center rounded-3xl border border-white/12 bg-black/20 p-6 text-center backdrop-blur-2xl">
-                  <div
-                    className={`relative mb-5 aspect-square w-56 max-w-[270px] overflow-hidden rounded-3xl border border-white/20 bg-white/10 shadow-[0_30px_80px_rgba(0,0,0,0.55)] transition-transform duration-500 sm:w-64 ${
-                      isPlaying ? "scale-100" : "scale-[0.94]"
-                    }`}
-                  >
-                    <CoverImage
-                      src={activeArt}
-                      ytId={currentTrack?.ytId}
-                      alt={currentTrack?.title}
-                      iconClassName="h-20 w-20 text-white/30"
+                  {vinylMode ? (
+                    <div className="mb-3">
+                      <VinylDisc
+                        coverUrl={activeArt}
+                        isPlaying={isPlaying}
+                        size={232}
+                        accent={palette.colors[0] || [120, 185, 255]}
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      className={`relative mb-3 aspect-square w-52 max-w-[245px] overflow-hidden rounded-3xl border border-white/20 bg-white/10 shadow-[0_30px_80px_rgba(0,0,0,0.55)] transition-transform duration-500 sm:w-56 ${
+                        isPlaying ? "scale-100" : "scale-[0.94]"
+                      }`}
+                    >
+                      <CoverImage
+                        src={activeArt}
+                        ytId={currentTrack?.ytId}
+                        alt={currentTrack?.title}
+                        iconClassName="h-20 w-20 text-white/30"
+                      />
+                    </div>
+                  )}
+
+                  <div className="mb-3 w-full max-w-[260px] opacity-90">
+                    <AudioVisualizer
+                      isPlaying={isPlaying}
+                      accent={palette.colors[0] || [120, 185, 255]}
+                      height={32}
+                      bars={30}
                     />
                   </div>
 
-                  <span className="rounded-full border border-white/15 bg-white/10 px-3 py-0.5 text-[10px] font-semibold tracking-wider text-white/85 uppercase">
-                    {currentTrack
-                      ? currentTrack.source === "local"
-                        ? `LOCAL LOSSLESS · ${currentTrack.format}`
-                        : "YT MUSIC · ART TRACK"
-                      : "WAV"}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-full border border-white/15 bg-white/10 px-3 py-0.5 text-[10px] font-semibold tracking-wider text-white/85 uppercase">
+                      {currentTrack
+                        ? activeOffline
+                          ? "OFFLINE CACHED · DSP READY"
+                          : currentTrack.source === "local"
+                          ? `LOCAL LOSSLESS · ${currentTrack.format}`
+                          : "YT MUSIC · ART TRACK"
+                        : "WAV"}
+                    </span>
+                    <button
+                      onClick={() => setVinylMode((v) => !v)}
+                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition ${
+                        vinylMode
+                          ? "border-white/40 bg-white text-black"
+                          : "border-white/15 bg-white/[0.07] text-white/75 hover:bg-white/15"
+                      }`}
+                    >
+                      {vinylMode ? "Cover" : "Vinyl"}
+                    </button>
+                  </div>
 
                   <h1 className="mt-2 max-w-md truncate text-2xl font-bold tracking-tight">
                     {currentTrack?.title || "Nothing Playing"}
@@ -1864,6 +2581,33 @@ export default function App() {
                         <ListPlus className="h-3 w-3" />
                         <span>Playlist</span>
                       </button>
+
+                      {currentTrack.source === "ytmusic" && currentTrack.ytId && (
+                        <button
+                          onClick={() => handleCacheTrackOffline(currentTrack)}
+                          disabled={cachingYtId === currentTrack.ytId}
+                          className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition ${
+                            activeOffline
+                              ? "border-emerald-400/45 bg-emerald-500/20 text-emerald-200"
+                              : "border-white/15 bg-white/[0.07] text-white/80 hover:bg-white/15"
+                          }`}
+                        >
+                          {cachingYtId === currentTrack.ytId ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : activeOffline ? (
+                            <Check className="h-3 w-3" />
+                          ) : (
+                            <Download className="h-3 w-3" />
+                          )}
+                          <span>
+                            {cachingYtId === currentTrack.ytId
+                              ? "Saving..."
+                              : activeOffline
+                              ? "Offline"
+                              : "Save Offline"}
+                          </span>
+                        </button>
+                      )}
 
                       <div className="ml-1 flex items-center gap-2">
                         <button
@@ -1971,53 +2715,91 @@ export default function App() {
                       />
                     </div>
                   ) : (
-                    <div className="dh-scroll flex-1 space-y-1.5 overflow-y-auto pr-1">
-                      {queue.length === 0 ? (
-                        <div className="flex h-full flex-col items-center justify-center text-center text-xs text-white/45">
-                          <ListMusic className="mb-2 h-6 w-6 opacity-50" />
-                          <p>Koi song chalao — Up Next Radio apne aap ban jayega.</p>
-                        </div>
-                      ) : (
-                        queue.map((track, idx) => {
-                          const active = idx === currentIndex;
-                          return (
-                            <div
-                              key={track.uid}
-                              onClick={() => setCurrentIndex(idx)}
-                              className={`group flex cursor-pointer items-center gap-3 rounded-2xl p-2 transition ${
-                                active
-                                  ? "border border-white/25 bg-white/18"
-                                  : "border border-transparent hover:bg-white/[0.09]"
-                              }`}
+                    <div className="flex min-h-0 flex-1 flex-col">
+                      {queue.length > 0 && (
+                        <div className="mb-2.5 flex items-center justify-between gap-2 px-1">
+                          <span className="text-[10px] uppercase tracking-wider text-white/40">
+                            Drag to reorder
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={handleSaveQueueAsPlaylist}
+                              className="flex items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-1 text-[11px] text-white/80 transition hover:bg-white/15"
+                              title="Save current queue as playlist"
                             >
-                              <div className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-white/10">
-                                <CoverImage
-                                  src={track.dataThumbnail || track.thumbnail}
-                                  ytId={track.ytId}
-                                  iconClassName="h-4 w-4 text-white/50"
-                                />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p className="truncate text-xs font-medium text-white">
-                                  {track.title}
-                                </p>
-                                <p className="truncate text-[11px] text-white/55">
-                                  {track.artist}
-                                </p>
-                              </div>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  removeFromQueue(idx);
-                                }}
-                                className="rounded-lg p-1 text-white/40 opacity-0 transition group-hover:opacity-100 hover:bg-white/15 hover:text-white"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          );
-                        })
+                              <Save className="h-3 w-3" />
+                              <span>Save</span>
+                            </button>
+                            <button
+                              onClick={handleClearQueue}
+                              className="flex items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-1 text-[11px] text-white/70 transition hover:bg-red-500/25 hover:text-red-200"
+                              title="Clear upcoming queue"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>Clear</span>
+                            </button>
+                          </div>
+                        </div>
                       )}
+                      <div className="dh-scroll flex-1 space-y-1.5 overflow-y-auto pr-1">
+                        {queue.length === 0 ? (
+                          <div className="flex h-full flex-col items-center justify-center text-center text-xs text-white/45">
+                            <ListMusic className="mb-2 h-6 w-6 opacity-50" />
+                            <p>Koi song chalao — Up Next Radio apne aap ban jayega.</p>
+                          </div>
+                        ) : (
+                          queue.map((track, idx) => {
+                            const active = idx === currentIndex;
+                            const isDragOver = dragOverQueueIdx === idx && dragQueueIdx !== idx;
+                            return (
+                              <div
+                                key={track.uid}
+                                data-wav-queue-idx={idx}
+                                onPointerDown={(e) => startQueuePointerDrag(e, idx)}
+                                onClick={() => {
+                                  if (suppressQueueClickRef.current) return;
+                                  setCurrentIndex(idx);
+                                }}
+                                className={`group flex select-none cursor-grab active:cursor-grabbing items-center gap-2.5 rounded-2xl p-2 transition ${
+                                  dragQueueIdx === idx
+                                    ? "scale-[0.98] border border-white/30 bg-white/15 opacity-55"
+                                    : isDragOver
+                                    ? "border border-sky-400/80 bg-sky-400/20 shadow-[0_0_0_1px_rgba(56,189,248,0.4)]"
+                                    : active
+                                    ? "border border-white/25 bg-white/18"
+                                    : "border border-transparent hover:bg-white/[0.09]"
+                                }`}
+                              >
+                                <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-white/30 group-hover:text-white/65" />
+                                <div className="h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-white/10">
+                                  <CoverImage
+                                    src={track.dataThumbnail || track.thumbnail}
+                                    ytId={track.ytId}
+                                    iconClassName="h-4 w-4 text-white/50"
+                                  />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate text-xs font-medium text-white">
+                                    {track.title}
+                                  </p>
+                                  <p className="truncate text-[11px] text-white/55">
+                                    {track.artist}
+                                  </p>
+                                </div>
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    removeFromQueue(idx);
+                                  }}
+                                  className="rounded-lg p-1 text-white/40 opacity-0 transition group-hover:opacity-100 hover:bg-white/15 hover:text-white"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
                     </div>
                   )}
                 </aside>
