@@ -72,6 +72,15 @@ export function PosterStudioModal({
   const [customText, setCustomText] = useState(lines.join("\n"));
   const [saving, setSaving] = useState(false);
   const [savedPath, setSavedPath] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   useEffect(() => {
     let cancelled = false;
@@ -148,12 +157,22 @@ export function PosterStudioModal({
       const headerY = cardTop + 26;
 
       if (artSrc) {
+        let safeSrc = artSrc;
+        if (
+          (artSrc.startsWith("http://") || artSrc.startsWith("https://")) &&
+          !artSrc.startsWith("http://127.0.0.1")
+        ) {
+          try {
+            safeSrc = await invoke<string>("fetch_image_data_url", { url: artSrc });
+          } catch {}
+        }
+        if (cancelled) return;
         const img = new Image();
         img.crossOrigin = "anonymous";
         await new Promise<void>((res) => {
           img.onload = () => res();
           img.onerror = () => res();
-          img.src = artSrc;
+          img.src = safeSrc;
         });
         if (cancelled) return;
 
@@ -244,6 +263,7 @@ export function PosterStudioModal({
     if (!canvas) return;
     setSaving(true);
     setSavedPath(null);
+    setSaveError(null);
     try {
       const dataUrl = canvas.toDataURL("image/png");
       const filename = `wav_${title.slice(0, 24)}_${Date.now()}.png`;
@@ -253,15 +273,20 @@ export function PosterStudioModal({
       });
       setSavedPath(path);
     } catch (err) {
-      setSavedPath(`Save error: ${String(err)}`);
+      setSaveError(`Save error: ${String(err)}`);
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-2xl">
-      <div className="grid max-h-[90vh] w-full max-w-4xl grid-cols-1 gap-6 overflow-hidden rounded-3xl border border-white/15 bg-[#0e1018]/90 p-6 shadow-2xl md:grid-cols-[1fr_320px]">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-2xl"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="grid max-h-[90vh] w-full max-w-4xl grid-cols-1 gap-6 overflow-hidden rounded-3xl border border-white/15 bg-[#0e1018]/90 p-6 shadow-2xl md:grid-cols-[1fr_320px]">
         {/* Live High-Res Preview */}
         <div className="flex items-center justify-center overflow-hidden rounded-2xl bg-black/40 p-4">
           <canvas
@@ -362,6 +387,11 @@ export function PosterStudioModal({
               <div className="flex items-start gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/15 p-2.5 text-[11px] text-emerald-200">
                 <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span className="break-all">Saved: {savedPath}</span>
+              </div>
+            )}
+            {saveError && (
+              <div className="rounded-xl border border-red-400/30 bg-red-500/15 p-2.5 text-[11px] text-red-200">
+                <span className="break-all">{saveError}</span>
               </div>
             )}
 

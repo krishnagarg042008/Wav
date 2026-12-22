@@ -36,6 +36,9 @@ export function loadWrapped(): WrappedData {
     const raw = localStorage.getItem(WRAPPED_KEY);
     if (!raw) return emptyWrapped();
     const parsed = JSON.parse(raw) as WrappedData;
+    if (!parsed || typeof parsed !== "object") return emptyWrapped();
+    if (!parsed.tracks || typeof parsed.tracks !== "object") parsed.tracks = {};
+    if (typeof parsed.totalSeconds !== "number" || !isFinite(parsed.totalSeconds)) parsed.totalSeconds = 0;
     if (!Array.isArray(parsed.hours) || parsed.hours.length !== 24) {
       parsed.hours = Array(24).fill(0);
     }

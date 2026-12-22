@@ -138,7 +138,7 @@ export function LocalLibraryPanel({
     try {
       const picked = await invoke<string | null>("pick_music_folder");
       if (!picked) return;
-      const clean = picked.replace(/\/+$/, "");
+      const clean = picked.replace(/[\\/]+$/, "");
       const next = folders.includes(clean) ? folders : [...folders, clean];
       setFolders(next);
       localStorage.setItem(FOLDER_STORAGE_KEY, JSON.stringify(next));

@@ -27,6 +27,7 @@ class WavAudioEngine {
 
   private currentGains: number[] = [...EQ_PRESETS.flat.gains];
   private currentReverb: ReverbPreset = "off";
+  private reverbBuffers: Partial<Record<Exclude<ReverbPreset, "off">, AudioBuffer>> = {};
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -92,7 +93,7 @@ class WavAudioEngine {
       this.wetGain.connect(this.analyser);
 
       this.analyser.connect(ctx.destination);
-      this.setReverb(this.currentReverb);
+      this.setReverb(this.currentReverb, true);
     } catch {
       // Already connected during HMR
     }
@@ -115,7 +116,8 @@ class WavAudioEngine {
     gains.forEach((db, i) => this.setBandGain(i, db));
   }
 
-  public setReverb(preset: ReverbPreset) {
+  public setReverb(preset: ReverbPreset, force = false) {
+    if (!force && preset === this.currentReverb && this.convolver?.buffer) return;
     this.currentReverb = preset;
     if (!this.ctx || !this.convolver || !this.wetGain || !this.dryGain) return;
 
@@ -133,17 +135,19 @@ class WavAudioEngine {
     };
 
     const { dur, decay, wet } = specs[preset];
-    const rate = this.ctx.sampleRate;
-    const len = Math.floor(rate * dur);
-    const impulse = this.ctx.createBuffer(2, len, rate);
-
-    for (let ch = 0; ch < 2; ch++) {
-      const data = impulse.getChannelData(ch);
-      for (let i = 0; i < len; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    let impulse = this.reverbBuffers[preset];
+    if (!impulse || impulse.sampleRate !== this.ctx.sampleRate) {
+      const rate = this.ctx.sampleRate;
+      const len = Math.floor(rate * dur);
+      impulse = this.ctx.createBuffer(2, len, rate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < len; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+        }
       }
+      this.reverbBuffers[preset] = impulse;
     }
-
     this.convolver.buffer = impulse;
     this.wetGain.gain.setTargetAtTime(wet, now, 0.08);
     this.dryGain.gain.setTargetAtTime(1 - wet * 0.35, now, 0.08);

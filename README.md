@@ -7,7 +7,7 @@
 
 ---
 
-## What's New in v1.1.0
+## What's New in v1.1.2
 
 * **Native Media Keys & AirPods Controls** — Control playback from your keyboard, AirPods, macOS Control Center / Lock Screen, and Windows Media Overlay.
 * **Menu Bar / System Tray** — Live track status with Play/Pause, Next, Previous, and Dynamic Pill controls right from your top bar.
@@ -55,7 +55,7 @@ DMG_URL=$(curl -fsSL https://api.github.com/repos/krishnagarg042008/wav/releases
 </details>
 
 ### Windows (x64)
-1. Download `Wav_1.1.0_x64-setup.exe` (or `.msi`) from [**Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
+1. Download `Wav_1.1.2_x64-setup.exe` (or `.msi`) from [**Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
 2. Run the installer (if Windows SmartScreen appears, click **More info → Run anyway**).
 
 ---

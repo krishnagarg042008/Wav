@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import { audioEngine } from "../utils/audioEngine";
 
+const DEFAULT_SECONDARY: [number, number, number] = [255, 255, 255];
+
 interface AudioVisualizerProps {
   isPlaying: boolean;
   accent: [number, number, number];
@@ -13,34 +15,45 @@ interface AudioVisualizerProps {
 export function AudioVisualizer({
   isPlaying,
   accent,
-  secondary = [255, 255, 255],
+  secondary = DEFAULT_SECONDARY,
   height = 56,
   bars = 36,
   className = "",
 }: AudioVisualizerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const smoothedRef = useRef<number[]>(new Array(bars).fill(0.08));
+  const smoothedRef = useRef<number[]>(new Array(bars).fill(0.06));
+  const phaseRef = useRef<number>(0);
+
+  const [ar, ag, ab] = accent;
+  const [sr, sg, sb] = secondary;
 
   useEffect(() => {
+    if (smoothedRef.current.length !== bars) {
+      smoothedRef.current = new Array(bars).fill(0.06);
+    }
+
     let raf = 0;
-    let phase = 0;
+    let active = true;
 
     const render = () => {
+      if (!active || document.hidden) return;
       const canvas = canvasRef.current;
-      if (canvas) {
+      let maxDelta = 0;
+
+      if (canvas && canvas.clientWidth > 0) {
         const ctx = canvas.getContext("2d");
         if (ctx) {
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          const w = canvas.clientWidth || 300;
+          const w = canvas.clientWidth;
           const h = height;
-          if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-            canvas.width = w * dpr;
-            canvas.height = h * dpr;
+          if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+            canvas.width = Math.round(w * dpr);
+            canvas.height = Math.round(h * dpr);
           }
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, w, h);
 
-          const fft = audioEngine.getFrequencyData();
+          const fft = isPlaying ? audioEngine.getFrequencyData() : null;
           let hasLiveSignal = false;
           if (fft && isPlaying) {
             let sum = 0;
@@ -48,14 +61,15 @@ export function AudioVisualizer({
             hasLiveSignal = sum > 25;
           }
 
-          phase += isPlaying ? 0.085 : 0.015;
+          if (isPlaying) phaseRef.current += 0.085;
+          const phase = phaseRef.current;
           const gap = 3;
           const barW = Math.max(2, (w - gap * (bars - 1)) / bars);
 
           const grad = ctx.createLinearGradient(0, h, 0, 0);
-          grad.addColorStop(0, `rgba(${accent[0]}, ${accent[1]}, ${accent[2]}, 0.55)`);
-          grad.addColorStop(0.6, `rgba(${accent[0]}, ${accent[1]}, ${accent[2]}, 0.92)`);
-          grad.addColorStop(1, `rgba(${secondary[0]}, ${secondary[1]}, ${secondary[2]}, 0.95)`);
+          grad.addColorStop(0, `rgba(${ar}, ${ag}, ${ab}, 0.55)`);
+          grad.addColorStop(0.6, `rgba(${ar}, ${ag}, ${ab}, 0.92)`);
+          grad.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0.95)`);
           ctx.fillStyle = grad;
 
           for (let i = 0; i < bars; i++) {
@@ -72,8 +86,9 @@ export function AudioVisualizer({
               target = Math.max(0.08, Math.min(0.95, (0.36 + wave1 + wave2 + pulse) * env));
             }
 
-            const prev = smoothedRef.current[i] ?? 0.08;
+            const prev = smoothedRef.current[i] ?? 0.06;
             const next = prev + (target - prev) * (target > prev ? 0.35 : 0.16);
+            maxDelta = Math.max(maxDelta, Math.abs(next - target));
             smoothedRef.current[i] = next;
 
             const barH = Math.max(3, next * (h - 4));
@@ -87,12 +102,27 @@ export function AudioVisualizer({
           }
         }
       }
-      raf = requestAnimationFrame(render);
+
+      if (isPlaying || maxDelta > 0.004) {
+        raf = requestAnimationFrame(render);
+      }
     };
 
+    const onVis = () => {
+      if (!document.hidden && active) {
+        cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(render);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
     raf = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(raf);
-  }, [isPlaying, accent, secondary, height, bars]);
+
+    return () => {
+      active = false;
+      cancelAnimationFrame(raf);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [isPlaying, ar, ag, ab, sr, sg, sb, height, bars]);
 
   return (
     <canvas
@@ -159,6 +189,7 @@ export function VinylDisc({
             <img
               src={coverUrl}
               alt="Vinyl Label"
+              referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
             />
           ) : (

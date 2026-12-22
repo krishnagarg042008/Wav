@@ -1,12 +1,31 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Disc3 } from "lucide-react";
 
+const MAX_CACHE = 150;
 const resolvedCache = new Map<string, string>();
 const inflight = new Map<string, Promise<string>>();
 
+function cacheGet(key: string): string | undefined {
+  const val = resolvedCache.get(key);
+  if (val !== undefined) {
+    resolvedCache.delete(key);
+    resolvedCache.set(key, val);
+  }
+  return val;
+}
+
+function cacheSet(key: string, val: string) {
+  if (resolvedCache.has(key)) resolvedCache.delete(key);
+  resolvedCache.set(key, val);
+  if (resolvedCache.size > MAX_CACHE) {
+    const oldest = resolvedCache.keys().next().value;
+    if (oldest !== undefined) resolvedCache.delete(oldest);
+  }
+}
+
 function fetchViaRustCached(url: string): Promise<string> {
-  const cached = resolvedCache.get(url);
+  const cached = cacheGet(url);
   if (cached) return Promise.resolve(cached);
 
   const pending = inflight.get(url);
@@ -14,7 +33,7 @@ function fetchViaRustCached(url: string): Promise<string> {
 
   const p = invoke<string>("fetch_image_data_url", { url })
     .then((dataUrl) => {
-      resolvedCache.set(url, dataUrl);
+      cacheSet(url, dataUrl);
       inflight.delete(url);
       return dataUrl;
     })
@@ -42,22 +61,26 @@ export function CoverImage({
   className = "h-full w-full object-cover",
   iconClassName = "h-5 w-5 text-white/40",
 }: CoverImageProps) {
-  const initialSrc = (src && resolvedCache.get(src)) || src || "";
+  const initialSrc = (src && cacheGet(src)) || src || "";
   const [displaySrc, setDisplaySrc] = useState<string>(initialSrc);
   const [stage, setStage] = useState<number>(0);
+  const reqTokenRef = useRef(0);
 
   useEffect(() => {
-    const next = (src && resolvedCache.get(src)) || src || "";
+    reqTokenRef.current += 1;
+    const next = (src && cacheGet(src)) || src || "";
     setDisplaySrc(next);
     setStage(0);
   }, [src, ytId]);
 
   const handleError = async () => {
-    // Stage 0 -> Fetch via Rust (bypasses WKWebView Referer / CORS blocks)
+    const token = reqTokenRef.current;
+
     if (stage === 0 && src && src.startsWith("http")) {
       setStage(1);
       try {
         const dataUrl = await fetchViaRustCached(src);
+        if (reqTokenRef.current !== token) return;
         setDisplaySrc(dataUrl);
         return;
       } catch {
@@ -65,20 +88,22 @@ export function CoverImage({
       }
     }
 
-    // Stage 1 -> Guaranteed YouTube CDN fallback
+    if (reqTokenRef.current !== token) return;
+
     if (stage <= 1 && ytId) {
       setStage(2);
       const ytUrl = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
       try {
         const dataUrl = await fetchViaRustCached(ytUrl);
+        if (reqTokenRef.current !== token) return;
         setDisplaySrc(dataUrl);
       } catch {
+        if (reqTokenRef.current !== token) return;
         setDisplaySrc(ytUrl);
       }
       return;
     }
 
-    // Stage 2 -> Clean disc placeholder (never show ugly broken image box)
     setStage(3);
   };
 

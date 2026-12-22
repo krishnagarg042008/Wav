@@ -9,8 +9,9 @@
     overflow: hidden;
     background: #07080c;
     color: #f8fafc;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "Inter", sans-serif;
     user-select: none;
+    -webkit-user-select: none;
     -webkit-font-smoothing: antialiased;
   }
 
@@ -21,8 +22,30 @@
     overflow: hidden;
     background: transparent;
   }
+
+  input,
+  textarea,
+  [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 1.5px solid rgba(255, 255, 255, 0.45);
+    outline-offset: 2px;
+  }
+
+  button:focus:not(:focus-visible) {
+    outline: none;
+  }
 }
 
+.dh-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
 .dh-scroll::-webkit-scrollbar {
   width: 5px;
 }
@@ -34,7 +57,7 @@
   border-radius: 999px;
 }
 .dh-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.32);
 }
 
 .dh-no-scroll {
@@ -121,10 +144,16 @@ html.pill-mode #root {
 
 .dh-art-swirl-a {
   animation: dh-swirl-a 24s ease-in-out infinite;
-  will-change: transform;
 }
 
 .dh-art-swirl-b {
   animation: dh-swirl-b 31s ease-in-out infinite;
-  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dh-art-swirl-a,
+  .dh-art-swirl-b,
+  .dh-wave-bar {
+    animation: none !important;
+  }
 }

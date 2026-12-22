@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
@@ -73,6 +73,13 @@ export function PlaylistsPanel({
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const importCancelRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      importCancelRef.current = true;
+    };
+  }, []);
 
   const selectedPlaylist = playlists.find((p) => p.id === selectedId) || null;
 
@@ -97,6 +104,7 @@ export function PlaylistsPanel({
     const url = importUrl.trim();
     if (!url) return;
 
+    importCancelRef.current = false;
     setImporting(true);
     setImportError(null);
     setImportProgress("Reading playlist metadata...");
@@ -106,7 +114,15 @@ export function PlaylistsPanel({
         url,
       });
 
-      const finalTracks: PlaylistTrack[] = resp.resolved.map(rawToPlaylistTrack);
+      if (importCancelRef.current) return;
+      const seenYt = new Set<string>();
+      const finalTracks: PlaylistTrack[] = [];
+      for (const r of resp.resolved) {
+        if (r.id && !seenYt.has(r.id)) {
+          seenYt.add(r.id);
+          finalTracks.push(rawToPlaylistTrack(r));
+        }
+      }
 
       // For Spotify & Apple Music: match tracks to YT Music Art Tracks in fast parallel batches of 4
       if (resp.pending.length > 0) {
@@ -114,6 +130,7 @@ export function PlaylistsPanel({
         let done = 0;
 
         for (let i = 0; i < total; i += 4) {
+          if (importCancelRef.current) return;
           const batch = resp.pending.slice(i, i + 4);
           const matched = await Promise.all(
             batch.map((seed) =>
@@ -124,8 +141,12 @@ export function PlaylistsPanel({
             )
           );
 
+          if (importCancelRef.current) return;
           for (const m of matched) {
-            if (m) finalTracks.push(rawToPlaylistTrack(m));
+            if (m && m.id && !seenYt.has(m.id)) {
+              seenYt.add(m.id);
+              finalTracks.push(rawToPlaylistTrack(m));
+            }
           }
           done = Math.min(total, i + batch.length);
           setImportProgress(
@@ -366,7 +387,12 @@ export function PlaylistsPanel({
             </div>
             <button
               type="button"
-              onClick={() => setShowImport(false)}
+              onClick={() => {
+                importCancelRef.current = true;
+                setImporting(false);
+                setImportProgress(null);
+                setShowImport(false);
+              }}
               className="rounded-full p-1 text-white/60 hover:bg-white/15 hover:text-white"
             >
               <X className="h-4 w-4" />

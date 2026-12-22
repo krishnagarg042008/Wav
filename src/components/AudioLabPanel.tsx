@@ -175,8 +175,8 @@ export function AudioLabPanel({
             }`}
           >
             {isLocalTrack
-              ? "Active on Local FLAC / MP3"
-              : "Applies to Local FLAC / MP3 Files"}
+              ? "Active on Local & Offline Audio"
+              : "Applies to Local & Offline Cached Tracks"}
           </span>
         </div>
 

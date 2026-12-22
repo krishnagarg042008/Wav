@@ -57,6 +57,7 @@ export function SettingsModal({
   const [progressText, setProgressText] = useState("");
 
   useEffect(() => {
+    if (!open) return;
     const unlisten = listen<{ status: string; percent: number }>(
       "wav-update-progress",
       (e) => {
@@ -66,7 +67,7 @@ export function SettingsModal({
     return () => {
       unlisten.then((fn) => fn()).catch(() => {});
     };
-  }, []);
+  }, [open]);
 
   if (!open) return null;
 

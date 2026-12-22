@@ -47,6 +47,8 @@ import {
   Users,
   Waves,
   X,
+  Repeat1,
+  Shuffle,
 } from "lucide-react";
 import { LiveBackdrop } from "./components/LiveBackdrop";
 import { CoverImage } from "./components/CoverImage";
@@ -65,6 +67,8 @@ import {
 import { JamChatMessage, JamPeer, JamRoomPanel } from "./components/JamRoomPanel";
 import { SettingsModal, UpdateInfo } from "./components/SettingsModal";
 // WAV_V110_WIRED
+// WAV_PERFECTION_V112
+// WAV_APP_DEEP_FIX
 import {
   DEFAULT_PALETTE,
   ExtractedPalette,
@@ -173,9 +177,7 @@ function extractYouTubeId(input: string): string | null {
 }
 
 function getTrackKey(track: Track): string {
-  return track.source === "ytmusic" && track.ytId
-    ? `yt:${track.ytId}`
-    : `local:${track.title}`;
+  return track.ytId ? `yt:${track.ytId}` : `local:${track.title}`;
 }
 
 function toTrack(r: RawMusicTrack): Track {
@@ -231,7 +233,21 @@ export default function App() {
   const [deskMode, setDeskMode] = useState(false);
   const [pillOpen, setPillOpen] = useState(false);
   const [posterLines, setPosterLines] = useState<string[] | null>(null);
-  const [vinylMode, setVinylMode] = useState(false);
+  const [vinylMode, setVinylMode] = useState<boolean>(() => {
+    try { return localStorage.getItem("wav_vinyl_v1") === "1"; } catch { return false; }
+  });
+  const [shuffle, setShuffle] = useState<boolean>(() => {
+    try { return localStorage.getItem("wav_shuffle_v1") === "1"; } catch { return false; }
+  });
+  const [repeatMode, setRepeatMode] = useState<"off" | "all" | "one">(() => {
+    try {
+      const v = localStorage.getItem("wav_repeat_v1");
+      return v === "off" || v === "one" || v === "all" ? v : "all";
+    } catch {
+      return "all";
+    }
+  });
+  const [dragFileHover, setDragFileHover] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
 
@@ -249,7 +265,7 @@ export default function App() {
   });
 
   const [offlineTracks, setOfflineTracks] = useState<OfflineTrackEntry[]>([]);
-  const [cachingYtId, setCachingYtId] = useState<string | null>(null);
+  const [cachingYtIds, setCachingYtIds] = useState<Record<string, boolean>>({});
   const [dragQueueIdx, setDragQueueIdx] = useState<number | null>(null);
   const [dragOverQueueIdx, setDragOverQueueIdx] = useState<number | null>(null);
   const suppressQueueClickRef = useRef(false);
@@ -343,7 +359,21 @@ export default function App() {
   const setPlaybackRef = useRef<(play: boolean) => void>(() => {});
   const handleSeekRef = useRef<(sec: number) => void>(() => {});
   const handleTogglePillRef = useRef<() => void>(() => {});
-  const crossfadeLockRef = useRef<string | null>(null);
+  const crossfadeLockRef = useRef<string | null>(null); // WAV_APP_OPT_V1
+  const lastSentFadeVolRef = useRef<number>(-1);
+  const lastAdvanceAtRef = useRef<number>(0);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const shuffleRef = useRef(shuffle);
+  shuffleRef.current = shuffle;
+  const repeatModeRef = useRef(repeatMode);
+  repeatModeRef.current = repeatMode;
+  const handleTrackEndedRef = useRef<() => void>(() => {});
+  const playbackMetaRef = useRef({ currentTime: 0, duration: 0 });
+  playbackMetaRef.current = { currentTime, duration };
+  const jamSessionRef = useRef(0);
+  const jamSeekTimerRef = useRef<number | null>(null);
+  const prefsHydratedRef = useRef(false);
   const jamPollTimerRef = useRef<number | null>(null);
   const jamPollBusyRef = useRef(false);
   const jamLastIdRef = useRef<string | null>(null);
@@ -361,10 +391,9 @@ export default function App() {
   }>({ code: null, role: null, userName: "Listener", track: null, time: 0, playing: false });
 
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] ?? null : null;
-  const activeOffline =
-    currentTrack?.source === "ytmusic" && currentTrack.ytId
-      ? offlineTracks.find((o) => o.yt_id === currentTrack.ytId) ?? null
-      : null;
+  const activeOffline = currentTrack?.ytId
+    ? offlineTracks.find((o) => o.yt_id === currentTrack.ytId) ?? null
+    : null;
   const usesLocalAudio = Boolean(
     currentTrack &&
       ((currentTrack.source === "local" && currentTrack.localUrl) || activeOffline)
@@ -404,6 +433,10 @@ export default function App() {
   useEffect(() => {
     loopRef.current = { a: loopA, b: loopB };
   }, [loopA, loopB]);
+
+  useEffect(() => {
+    if (view === "wrapped") setWrapped(loadWrapped());
+  }, [view]);
 
   const loadDynamicHome = async () => {
     setLoadingHome(true);
@@ -461,7 +494,9 @@ export default function App() {
         } else if (d.state === 2) {
           setIsPlaying(false);
         } else if (d.state === 0) {
-          playNextRef.current();
+          if (Date.now() - lastAdvanceAtRef.current < 1800) return;
+          lastAdvanceAtRef.current = Date.now();
+          handleTrackEndedRef.current();
         }
       } else if (d.type === "progress" && activeSourceRef.current === "ytmusic") {
         const ct = Number(d.currentTime) || 0;
@@ -521,8 +556,10 @@ export default function App() {
         : offlineHit?.stream_url;
 
     crossfadeLockRef.current = null;
+    lastSentFadeVolRef.current = -1;
     if (localStreamUrl) {
-      if (ytReadyRef.current) sendToYtBridge({ cmd: "pause" });
+      pendingYtIdRef.current = null;
+      sendToYtBridge({ cmd: "pause" });
       const audio = audioRef.current;
       if (audio) {
         audioEngine.attachLocalAudio(audio);
@@ -554,7 +591,7 @@ export default function App() {
         },
         5
       );
-      setWrapped(loadWrapped());
+      if (viewRef.current === "wrapped") setWrapped(loadWrapped());
     }, 5000);
     return () => clearInterval(id);
   }, [isPlaying, currentTrack?.uid]);
@@ -616,7 +653,7 @@ export default function App() {
       }
       try {
         let imgSrc = currentTrack.dataThumbnail;
-        if (!imgSrc && currentTrack.thumbnail.startsWith("http")) {
+        if (!imgSrc && currentTrack.thumbnail.startsWith("http") && !currentTrack.thumbnail.startsWith("http://127.0.0.1")) {
           imgSrc = await invoke<string>("fetch_image_data_url", {
             url: currentTrack.thumbnail,
           });
@@ -644,11 +681,12 @@ export default function App() {
 
   useEffect(() => {
     const effVol = muted ? 0 : volume;
+    lastSentFadeVolRef.current = effVol;
     if (audioRef.current) audioRef.current.volume = effVol / 100;
     if (ytReadyRef.current) {
       sendToYtBridge({ cmd: "volume", volume: effVol });
     }
-  }, [volume, muted]);
+  }, [volume, muted, crossfadeEnabled]);
 
   const setPlaybackExplicit = (shouldPlay: boolean) => {
     if (!currentTrack) return;
@@ -683,9 +721,46 @@ export default function App() {
     }
   };
 
+  const pickRandomNextIndex = (cur: number, len: number): number => {
+    if (len <= 1) return cur;
+    let next = cur;
+    for (let i = 0; i < 6 && next === cur; i++) {
+      next = Math.floor(Math.random() * len);
+    }
+    if (next === cur) next = (cur + 1) % len;
+    return next;
+  };
+
   const playNext = () => {
     if (queue.length === 0) return;
-    setCurrentIndex((prev) => (prev + 1) % queue.length);
+    setCurrentIndex((prev) => {
+      if (shuffleRef.current && queue.length > 1) {
+        return pickRandomNextIndex(prev, queue.length);
+      }
+      return (prev + 1) % queue.length;
+    });
+  };
+
+  const handleTrackEnded = () => {
+    if (queue.length === 0) return;
+    const mode = repeatModeRef.current;
+    if (mode === "one") {
+      crossfadeLockRef.current = null;
+      handleSeek(0);
+      setPlaybackExplicit(true);
+      return;
+    }
+    if (shuffleRef.current && queue.length > 1) {
+      setCurrentIndex((prev) => pickRandomNextIndex(prev, queue.length));
+      return;
+    }
+    if (currentIndex + 1 < queue.length) {
+      setCurrentIndex(currentIndex + 1);
+    } else if (mode === "all") {
+      setCurrentIndex(0);
+    } else {
+      setIsPlaying(false);
+    }
   };
 
   const playPrev = () => {
@@ -697,8 +772,23 @@ export default function App() {
     setCurrentIndex((prev) => (prev - 1 + queue.length) % queue.length);
   };
 
+  const cycleRepeatMode = () => {
+    setRepeatMode((m) => {
+      const next = m === "off" ? "all" : m === "all" ? "one" : "off";
+      showToast(
+        next === "one"
+          ? "Repeat One"
+          : next === "all"
+          ? "Repeat Queue"
+          : "Repeat Off"
+      );
+      return next;
+    });
+  };
+
   useEffect(() => {
     playNextRef.current = playNext;
+    handleTrackEndedRef.current = handleTrackEnded;
     playPrevRef.current = playPrev;
     togglePlayRef.current = togglePlay;
     setPlaybackRef.current = setPlaybackExplicit;
@@ -706,7 +796,29 @@ export default function App() {
     handleTogglePillRef.current = handleTogglePill;
   });
 
-  // Persist native settings
+  // Hydrate saved audio preferences once on mount
+  useEffect(() => {
+    try {
+      const sv = localStorage.getItem("wav_volume_v1");
+      if (sv !== null) {
+        const n = Number(sv);
+        if (isFinite(n) && n >= 0 && n <= 100) setVolume(n);
+      }
+      const sp = localStorage.getItem("wav_eq_preset_v1");
+      if (sp && sp !== "flat" && sp !== "custom") {
+        handleSelectPreset(sp);
+      }
+      const sr = localStorage.getItem("wav_reverb_v1");
+      if (sr === "room" || sr === "hall" || sr === "cathedral") {
+        handleChangeReverb(sr);
+      }
+    } catch {}
+    window.setTimeout(() => {
+      prefsHydratedRef.current = true;
+    }, 0);
+  }, []);
+
+  // Persist native & audio preferences
   useEffect(() => {
     try {
       localStorage.setItem("wav_discord_enabled_v1", discordEnabled ? "1" : "0");
@@ -714,8 +826,28 @@ export default function App() {
       localStorage.setItem("wav_crossfade_enabled_v1", crossfadeEnabled ? "1" : "0");
       localStorage.setItem("wav_crossfade_sec_v1", String(crossfadeSec));
       localStorage.setItem("wav_jam_name_v1", jamUserName);
+      localStorage.setItem("wav_vinyl_v1", vinylMode ? "1" : "0");
+      localStorage.setItem("wav_shuffle_v1", shuffle ? "1" : "0");
+      localStorage.setItem("wav_repeat_v1", repeatMode);
+      if (prefsHydratedRef.current) {
+        localStorage.setItem("wav_volume_v1", String(volume));
+        localStorage.setItem("wav_eq_preset_v1", activePreset);
+        localStorage.setItem("wav_reverb_v1", reverb);
+      }
     } catch {}
-  }, [discordEnabled, discordClientId, crossfadeEnabled, crossfadeSec, jamUserName]);
+  }, [
+    discordEnabled,
+    discordClientId,
+    crossfadeEnabled,
+    crossfadeSec,
+    jamUserName,
+    vinylMode,
+    shuffle,
+    repeatMode,
+    volume,
+    activePreset,
+    reverb,
+  ]);
 
   // Startup: load offline cache + silent update check
   const refreshOfflineTracks = () => {
@@ -756,6 +888,100 @@ export default function App() {
       unlistenVis.then((fn) => fn()).catch(() => {});
       unlistenSeek.then((fn) => fn()).catch(() => {});
       unlistenTray.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
+  // Pro Keyboard Shortcuts (Cmd/Ctrl+K, /, Arrows, M, S, R)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+      );
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        const input = document.querySelector<HTMLInputElement>("header input");
+        if (input) {
+          input.focus();
+          input.select();
+        }
+        return;
+      }
+
+      if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "/") {
+        e.preventDefault();
+        const input = document.querySelector<HTMLInputElement>("header input");
+        input?.focus();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          playNextRef.current();
+        } else {
+          const { currentTime: ct, duration: dur } = playbackMetaRef.current;
+          handleSeekRef.current(dur > 0 ? Math.min(dur - 0.5, ct + 5) : ct + 5);
+        }
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          playPrevRef.current();
+        } else {
+          const { currentTime: ct } = playbackMetaRef.current;
+          handleSeekRef.current(Math.max(0, ct - 5));
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMuted(false);
+        setVolume((v) => Math.min(100, v + 5));
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMuted(false);
+        setVolume((v) => Math.max(0, v - 5));
+      } else if (e.key === "m" || e.key === "M") {
+        setMuted((m) => !m);
+      } else if (e.key === "s" || e.key === "S") {
+        setShuffle((prev) => {
+          showToast(!prev ? "Shuffle On" : "Shuffle Off");
+          return !prev;
+        });
+      } else if (e.key === "r" || e.key === "R") {
+        cycleRepeatMode();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Native OS Drag-and-Drop (drop audio files/folders from Finder or Explorer)
+  useEffect(() => {
+    const unEnter = listen("tauri://drag-enter", () => setDragFileHover(true));
+    const unLeave = listen("tauri://drag-leave", () => setDragFileHover(false));
+    const unDrop = listen<{ paths?: string[] }>("tauri://drag-drop", async (ev) => {
+      setDragFileHover(false);
+      const paths = ev.payload?.paths;
+      if (!Array.isArray(paths) || paths.length === 0) return;
+      try {
+        const tracks = await invoke<ScannedLocalTrack[]>("inspect_audio_files", { paths });
+        if (tracks.length === 0) {
+          showToast("No supported audio files found (FLAC/MP3/WAV/M4A).");
+          return;
+        }
+        handlePlayLocalScannedList(tracks, 0);
+        showToast(`Playing ${tracks.length} local ${tracks.length === 1 ? "track" : "tracks"}!`);
+      } catch (err) {
+        showToast(`Drop error: ${String(err)}`);
+      }
+    });
+    return () => {
+      unEnter.then((fn) => fn()).catch(() => {});
+      unLeave.then((fn) => fn()).catch(() => {});
+      unDrop.then((fn) => fn()).catch(() => {});
     };
   }, []);
 
@@ -810,6 +1036,8 @@ export default function App() {
     } else if (
       queue.length > 1 &&
       loopA === null &&
+      repeatMode !== "one" &&
+      (repeatMode === "all" || shuffle || currentIndex + 1 < queue.length) &&
       duration > crossfadeSec + 6 &&
       remaining <= crossfadeSec &&
       remaining > 0
@@ -817,11 +1045,14 @@ export default function App() {
       factor = Math.max(0.08, remaining / crossfadeSec);
       if (remaining <= 0.65 && crossfadeLockRef.current !== currentTrack.uid) {
         crossfadeLockRef.current = currentTrack.uid;
-        playNextRef.current();
+        lastAdvanceAtRef.current = Date.now();
+        handleTrackEndedRef.current();
       }
     }
 
     const scaled = Math.round(baseVol * factor);
+    if (lastSentFadeVolRef.current === scaled) return;
+    lastSentFadeVolRef.current = scaled;
     if (usesLocalAudio && audioRef.current) {
       audioRef.current.volume = Math.max(0, Math.min(1, scaled / 100));
     } else if (ytReadyRef.current) {
@@ -836,7 +1067,8 @@ export default function App() {
       showToast("Already saved in Offline Vault!");
       return;
     }
-    setCachingYtId(track.ytId);
+    const targetYtId = track.ytId;
+    setCachingYtIds((prev) => ({ ...prev, [targetYtId]: true }));
     showToast("Caching offline audio...");
     try {
       const saved = await invoke<OfflineTrackEntry>("cache_track_offline", {
@@ -852,15 +1084,35 @@ export default function App() {
     } catch (e) {
       showToast(String(e));
     } finally {
-      setCachingYtId(null);
+      setCachingYtIds((prev) => {
+        const next = { ...prev };
+        delete next[targetYtId];
+        return next;
+      });
     }
   };
 
   const handleRemoveOfflineTrack = async (ytId: string) => {
     try {
+      const target = offlineTracks.find((x) => x.yt_id === ytId);
+      const isPlayingThisFile =
+        currentTrack?.source === "local" &&
+        currentTrack.ytId === ytId &&
+        target &&
+        currentTrack.localUrl === target.stream_url;
+      if (isPlayingThisFile && audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.removeAttribute("src");
+        audioRef.current.load();
+        setIsPlaying(false);
+      }
       await invoke("remove_offline_track", { ytId });
       setOfflineTracks((prev) => prev.filter((x) => x.yt_id !== ytId));
-      showToast("Removed from Offline Vault");
+      showToast(
+        isPlayingThisFile
+          ? "Removed active offline file — playback paused"
+          : "Removed from Offline Vault"
+      );
     } catch (e) {
       showToast("Remove failed: " + String(e));
     }
@@ -1025,17 +1277,8 @@ export default function App() {
   const handleSaveQueueAsPlaylist = () => {
     if (queue.length === 0) return;
     const name = `Queue · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
-    const created: any = createPlaylist(name);
-    const listAfter = loadPlaylists();
-    const targetId = Array.isArray(created)
-      ? created[0]?.id
-      : created?.id || listAfter[0]?.id;
-    if (targetId) {
-      for (const t of queue) {
-        addTrackToPlaylist(targetId, toPlaylistTrack(t));
-      }
-    }
-    setPlaylists(loadPlaylists());
+    const updated = createPlaylist(name, "Wav", queue.map(toPlaylistTrack));
+    setPlaylists(updated);
     showToast(`Saved ${queue.length} songs to "${name}"`);
   };
 
@@ -1046,7 +1289,7 @@ export default function App() {
   const syncJamPeersUI = () => {
     const now = Date.now();
     for (const [cid, p] of jamPeersMapRef.current.entries()) {
-      if (now - p.lastSeen > 22000) {
+      if (now - p.lastSeen > 32000) {
         jamPeersMapRef.current.delete(cid);
       }
     }
@@ -1059,19 +1302,49 @@ export default function App() {
     );
   };
 
-  const publishJamEvent = async (code: string, data: Record<string, any>) => {
+  const jamWithTimeout = async (promise: Promise<any>, ms: number, label: string): Promise<any> => {
+    let timer = 0;
     try {
-      await invoke("jam_publish", {
-        topic: jamTopicFromCode(code),
-        payload: JSON.stringify({
-          ...data,
-          clientId: jamClientIdRef.current,
-          sentAt: data.sentAt ?? Date.now(),
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error(label)), ms);
         }),
-      });
-    } catch (err) {
-      setJamStatus("error");
-      setJamError(String(err));
+      ]);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const publishJamEvent = async (code: string, data: Record<string, any>) => {
+    const sid = jamSessionRef.current;
+    const topic = jamTopicFromCode(code);
+    const payload = JSON.stringify({
+      ...data,
+      clientId: jamClientIdRef.current,
+      sentAt: data.sentAt ?? Date.now(),
+    });
+    try {
+      await jamWithTimeout(invoke("jam_publish", { topic, payload }), 6500, "Rust publish timeout");
+      return;
+    } catch (rustErr) {
+      const ac = new AbortController();
+      const t = window.setTimeout(() => ac.abort(), 6000);
+      try {
+        const res = await fetch(`https://ntfy.sh/${topic}`, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+          body: payload,
+          signal: ac.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (webErr) {
+        if (jamSessionRef.current !== sid) return;
+        setJamStatus("error");
+        setJamError(`Send failed (${String(rustErr)} | Web: ${String(webErr)})`);
+      } finally {
+        window.clearTimeout(t);
+      }
     }
   };
 
@@ -1138,13 +1411,41 @@ export default function App() {
   const pollJamOnce = async (cleanCode: string) => {
     if (jamPollBusyRef.current) return;
     jamPollBusyRef.current = true;
+    const sid = jamSessionRef.current;
     try {
       const since = jamLastIdRef.current || "10m";
-      const items = await invoke<{ id: string; message: string; time: number }[]>("jam_poll", {
-        topic: jamTopicFromCode(cleanCode),
-        since,
-      });
+      const topic = jamTopicFromCode(cleanCode);
+      let items: { id: string; message: string; time: number }[] = [];
+      try {
+        items = await jamWithTimeout(invoke("jam_poll", { topic, since }), 7000, "Rust poll timeout");
+      } catch (rustErr) {
+        const ac = new AbortController();
+        const t = window.setTimeout(() => ac.abort(), 6000);
+        try {
+          const res = await fetch(
+            `https://ntfy.sh/${topic}/json?poll=1&since=${encodeURIComponent(since)}`,
+            { signal: ac.signal }
+          );
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          for (const line of text.split("\n")) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const v = JSON.parse(trimmed);
+              if (v.event === "message" && v.id && v.message) {
+                items.push({ id: v.id, message: v.message, time: v.time || 0 });
+              }
+            } catch {}
+          }
+        } catch (webErr) {
+          throw new Error(`Rust: ${String(rustErr)} | Web: ${String(webErr)}`);
+        } finally {
+          window.clearTimeout(t);
+        }
+      }
 
+      if (jamSessionRef.current !== sid) return;
       setJamStatus("connected");
       setJamError(null);
 
@@ -1191,12 +1492,15 @@ export default function App() {
               ]);
             }
             if (jamStateRef.current.role === "host") {
-              publishJamEvent(cleanCode, {
-                type: "ping",
-                sender: jamStateRef.current.userName || "Host",
-                role: "host",
-              });
-              broadcastHostSync(cleanCode);
+              if (jamStateRef.current.track?.ytId) {
+                broadcastHostSync(cleanCode);
+              } else {
+                publishJamEvent(cleanCode, {
+                  type: "ping",
+                  sender: jamStateRef.current.userName || "Host",
+                  role: "host",
+                });
+              }
             }
           } else if (msg.type === "chat" && msg.text) {
             setJamMessages((m) => [
@@ -1214,6 +1518,7 @@ export default function App() {
         applyGuestSync(latestSync);
       }
     } catch (err) {
+      if (jamSessionRef.current !== sid) return;
       setJamStatus("error");
       setJamError(String(err));
     } finally {
@@ -1229,6 +1534,7 @@ export default function App() {
   };
 
   const connectJamRoom = (code: string, role: "host" | "guest") => {
+    jamSessionRef.current += 1;
     stopJamPolling();
     const clean = code.toUpperCase().trim();
     jamLastIdRef.current = null;
@@ -1244,14 +1550,13 @@ export default function App() {
     setJamError(null);
 
     const sender = jamUserName || (role === "host" ? "Host" : "Guest");
-    pollJamOnce(clean).then(() => {
-      publishJamEvent(clean, { type: "join", sender, role });
-      if (role === "host") broadcastHostSync(clean);
-    });
+    publishJamEvent(clean, { type: "join", sender, role });
+    if (role === "host") broadcastHostSync(clean);
+    pollJamOnce(clean);
 
     jamPollTimerRef.current = window.setInterval(() => {
       pollJamOnce(clean);
-    }, 1200);
+    }, 2500);
 
     showToast(role === "host" ? `Jam Room ${clean} live!` : `Joining Jam Room ${clean}...`);
   };
@@ -1264,6 +1569,7 @@ export default function App() {
   };
 
   const handleLeaveJamRoom = () => {
+    jamSessionRef.current += 1;
     if (jamRoomCode) {
       publishJamEvent(jamRoomCode, {
         type: "leave",
@@ -1304,16 +1610,17 @@ export default function App() {
     const id = window.setInterval(() => {
       const st = jamStateRef.current;
       if (!st.code || !st.role) return;
-      publishJamEvent(st.code, {
-        type: "ping",
-        sender: st.userName || "Listener",
-        role: st.role,
-      });
       if (st.role === "host" && st.track?.ytId) {
         broadcastHostSync(st.code);
+      } else {
+        publishJamEvent(st.code, {
+          type: "ping",
+          sender: st.userName || "Listener",
+          role: st.role,
+        });
       }
       syncJamPeersUI();
-    }, 5000);
+    }, 12000);
     return () => window.clearInterval(id);
   }, [jamRoomCode, jamRole]);
 
@@ -1361,6 +1668,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!pillOpen) return;
     const activeLyricIdx = lyrics
       ? getActiveLyricIndex(lyrics.lines, currentTime, lyrics.isSynced)
       : -1;
@@ -1379,6 +1687,7 @@ export default function App() {
       },
     }).catch(() => {});
   }, [
+    pillOpen,
     currentTrack?.uid,
     isPlaying,
     Math.floor(currentTime * 2),
@@ -1416,6 +1725,10 @@ export default function App() {
 
   const handleSeek = (sec: number) => {
     setCurrentTime(sec);
+    if (jamStateRef.current.role === "host" && jamStateRef.current.code) {
+      if (jamSeekTimerRef.current) window.clearTimeout(jamSeekTimerRef.current);
+      jamSeekTimerRef.current = window.setTimeout(() => broadcastHostSync(), 250);
+    }
     if (!currentTrack) return;
     if (usesLocalAudio && audioRef.current) {
       audioRef.current.currentTime = sec;
@@ -1447,7 +1760,7 @@ export default function App() {
   const addToQueue = (track: Track) => {
     const fresh: Track = {
       ...track,
-      uid: `ytm-${track.ytId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      uid: `${track.source}-${track.ytId || track.title}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
     setQueue((prev) => {
       const next = [...prev, fresh];
@@ -1801,7 +2114,7 @@ export default function App() {
           }
         }}
         onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
-        onEnded={playNext}
+        onEnded={() => { if (Date.now() - lastAdvanceAtRef.current < 1800) return; lastAdvanceAtRef.current = Date.now(); handleTrackEnded(); }}
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}
       />
@@ -1814,6 +2127,16 @@ export default function App() {
         onChange={handleLocalFiles}
         className="hidden"
       />
+
+      {dragFileHover && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xl">
+          <div className="rounded-3xl border-2 border-dashed border-white/45 bg-white/10 px-12 py-10 text-center shadow-2xl">
+            <FolderPlus className="mx-auto mb-3 h-10 w-10 text-white" />
+            <p className="text-lg font-bold text-white">Drop Audio Files or Folder</p>
+            <p className="mt-1 text-xs text-white/65">FLAC · WAV · MP3 · M4A · OGG — instant lossless playback</p>
+          </div>
+        </div>
+      )}
 
       <SettingsModal
         open={settingsOpen}
@@ -2321,8 +2644,10 @@ export default function App() {
             <div className="mt-auto rounded-2xl border border-white/10 bg-white/[0.04] p-3 text-[11px] text-white/55">
               <p className="font-medium text-white/80">Shortcuts</p>
               <p className="mt-1">Space · Play / Pause</p>
-              <p className="mt-0.5">D · Desk Mode</p>
-              <p className="mt-0.5">P · Dynamic Pill</p>
+              <p className="mt-0.5">⌘K / / · Search</p>
+              <p className="mt-0.5">← → · Seek · ↑ ↓ · Vol</p>
+              <p className="mt-0.5">S · Shuffle · R · Repeat</p>
+              <p className="mt-0.5">D · Desk · P · Pill</p>
             </div>
           </nav>
 
@@ -2704,7 +3029,24 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="mt-3 flex items-center gap-7">
+                  <div className="mt-3 flex items-center gap-6">
+                    <button
+                      onClick={() => {
+                        setShuffle((prev) => {
+                          showToast(!prev ? "Shuffle On" : "Shuffle Off");
+                          return !prev;
+                        });
+                      }}
+                      title="Shuffle (S)"
+                      className={`relative transition hover:scale-110 ${
+                        shuffle ? "text-emerald-300" : "text-white/45 hover:text-white/85"
+                      }`}
+                    >
+                      <Shuffle className="h-4 w-4" />
+                      {shuffle && (
+                        <span className="absolute -bottom-1.5 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-emerald-300" />
+                      )}
+                    </button>
                     <button
                       onClick={playPrev}
                       className="text-white/80 transition hover:scale-110 hover:text-white"
@@ -2726,6 +3068,24 @@ export default function App() {
                       className="text-white/80 transition hover:scale-110 hover:text-white"
                     >
                       <SkipForward className="h-6 w-6 fill-current" />
+                    </button>
+                    <button
+                      onClick={cycleRepeatMode}
+                      title={`Repeat: ${repeatMode} (R)`}
+                      className={`relative transition hover:scale-110 ${
+                        repeatMode !== "off"
+                          ? "text-emerald-300"
+                          : "text-white/45 hover:text-white/85"
+                      }`}
+                    >
+                      {repeatMode === "one" ? (
+                        <Repeat1 className="h-4 w-4" />
+                      ) : (
+                        <Repeat className="h-4 w-4" />
+                      )}
+                      {repeatMode !== "off" && (
+                        <span className="absolute -bottom-1.5 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-emerald-300" />
+                      )}
                     </button>
                   </div>
 
@@ -2770,14 +3130,14 @@ export default function App() {
                       {currentTrack.source === "ytmusic" && currentTrack.ytId && (
                         <button
                           onClick={() => handleCacheTrackOffline(currentTrack)}
-                          disabled={cachingYtId === currentTrack.ytId}
+                          disabled={Boolean(cachingYtIds[currentTrack.ytId])}
                           className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition ${
                             activeOffline
                               ? "border-emerald-400/45 bg-emerald-500/20 text-emerald-200"
                               : "border-white/15 bg-white/[0.07] text-white/80 hover:bg-white/15"
                           }`}
                         >
-                          {cachingYtId === currentTrack.ytId ? (
+                          {Boolean(cachingYtIds[currentTrack.ytId]) ? (
                             <Loader2 className="h-3 w-3 animate-spin" />
                           ) : activeOffline ? (
                             <Check className="h-3 w-3" />
@@ -2785,7 +3145,7 @@ export default function App() {
                             <Download className="h-3 w-3" />
                           )}
                           <span>
-                            {cachingYtId === currentTrack.ytId
+                            {Boolean(cachingYtIds[currentTrack.ytId])
                               ? "Saving..."
                               : activeOffline
                               ? "Offline"
@@ -3018,6 +3378,20 @@ export default function App() {
 
             <div className="flex items-center gap-4">
               <button
+                onClick={() => {
+                  setShuffle((prev) => {
+                    showToast(!prev ? "Shuffle On" : "Shuffle Off");
+                    return !prev;
+                  });
+                }}
+                title="Shuffle (S)"
+                className={`transition ${
+                  shuffle ? "text-emerald-300" : "text-white/45 hover:text-white"
+                }`}
+              >
+                <Shuffle className="h-3.5 w-3.5" />
+              </button>
+              <button
                 onClick={playPrev}
                 className="text-white/75 hover:text-white"
               >
@@ -3038,6 +3412,21 @@ export default function App() {
                 className="text-white/75 hover:text-white"
               >
                 <SkipForward className="h-4 w-4 fill-current" />
+              </button>
+              <button
+                onClick={cycleRepeatMode}
+                title={`Repeat: ${repeatMode} (R)`}
+                className={`transition ${
+                  repeatMode !== "off"
+                    ? "text-emerald-300"
+                    : "text-white/45 hover:text-white"
+                }`}
+              >
+                {repeatMode === "one" ? (
+                  <Repeat1 className="h-3.5 w-3.5" />
+                ) : (
+                  <Repeat className="h-3.5 w-3.5" />
+                )}
               </button>
             </div>
 

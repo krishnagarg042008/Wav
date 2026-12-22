@@ -140,6 +140,8 @@ export function LyricsPanel({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const userScrollUntilRef = useRef<number>(0);
+  const lyricSessionRef = useRef<number>(0);
+  const fixReqRef = useRef<number>(0);
 
   const anchorTimeRef = useRef<number>(currentTime);
   const anchorPerfRef = useRef<number>(performance.now());
@@ -164,11 +166,14 @@ export function LyricsPanel({
   const isSynced = lyrics?.isSynced ?? false;
 
   useEffect(() => {
+    lyricSessionRef.current += 1;
+    lineRefs.current = [];
     setSelectMode(false);
     setSelectedIndices([]);
     setSyncOffset(0);
     setHindiLines(null);
     setHinglishLines(null);
+    setTranslating(false);
     setLyricMode("original");
     setFixOpen(false);
   }, [lyrics]);
@@ -176,16 +181,17 @@ export function LyricsPanel({
   const runCandidateSearch = async (q: string) => {
     const trimmed = q.trim();
     if (!trimmed) return;
+    const reqId = ++fixReqRef.current;
     setFixLoading(true);
     try {
       const res = await invoke<LyricCandidate[]>("search_lyrics_candidates", {
         query: trimmed,
       });
-      setCandidates(res);
+      if (fixReqRef.current === reqId) setCandidates(res);
     } catch {
-      setCandidates([]);
+      if (fixReqRef.current === reqId) setCandidates([]);
     } finally {
-      setFixLoading(false);
+      if (fixReqRef.current === reqId) setFixLoading(false);
     }
   };
 
@@ -199,7 +205,7 @@ export function LyricsPanel({
   const switchLyricMode = async (mode: LyricMode) => {
     setLyricMode(mode);
     if (mode === "original" || lines.length === 0) return;
-
+    const session = lyricSessionRef.current;
     const rawTexts = lines.map((l) => l.text);
     const sample = rawTexts.slice(0, 6).join(" ");
     const isIndic = hasDevanagari(sample) || hasGurmukhi(sample);
@@ -218,12 +224,13 @@ export function LyricsPanel({
             lines: rawTexts,
             target: "hi",
           }));
+        if (lyricSessionRef.current !== session) return;
         setHindiLines(hi);
         setHinglishLines(hi.map(indicToHinglish));
       } catch {
-        setHinglishLines(rawTexts);
+        if (lyricSessionRef.current === session) setHinglishLines(rawTexts);
       } finally {
-        setTranslating(false);
+        if (lyricSessionRef.current === session) setTranslating(false);
       }
       return;
     }
@@ -240,11 +247,12 @@ export function LyricsPanel({
           lines: rawTexts,
           target: "hi",
         });
+        if (lyricSessionRef.current !== session) return;
         setHindiLines(hi);
       } catch {
-        setHindiLines(rawTexts);
+        if (lyricSessionRef.current === session) setHindiLines(rawTexts);
       } finally {
-        setTranslating(false);
+        if (lyricSessionRef.current === session) setTranslating(false);
       }
     }
   };
@@ -263,17 +271,21 @@ export function LyricsPanel({
   }, [currentTime, isPlaying]);
 
   useEffect(() => {
-    if (!isPlaying || !isSynced || lines.length === 0) return;
+    if (!isPlaying || !isSynced || lines.length === 0 || fixOpen) return;
 
     let rafId = 0;
-    const tick = () => {
-      const elapsed = (performance.now() - anchorPerfRef.current) / 1000;
-      setSmoothTime(anchorTimeRef.current + elapsed);
+    let lastPush = 0;
+    const tick = (now: number) => {
+      if (!document.hidden && now - lastPush >= 55) {
+        lastPush = now;
+        const elapsed = (now - anchorPerfRef.current) / 1000;
+        setSmoothTime(anchorTimeRef.current + elapsed);
+      }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, isSynced, lines.length]);
+  }, [isPlaying, isSynced, lines.length, fixOpen]);
 
   const effectiveTime = smoothTime + syncOffset;
   const activeIdx = getActiveLyricIndex(lines, effectiveTime, isSynced);

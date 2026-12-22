@@ -62,10 +62,34 @@ function colorDistance(a: RGB, b: RGB): number {
   return Math.sqrt(dr * dr + dg * dg + db * db);
 }
 
+const paletteCache = new Map<string, ExtractedPalette>();
+
+function savePaletteCache(key: string, val: ExtractedPalette) {
+  if (paletteCache.has(key)) paletteCache.delete(key);
+  paletteCache.set(key, val);
+  if (paletteCache.size > 60) {
+    const oldest = paletteCache.keys().next().value;
+    if (oldest !== undefined) paletteCache.delete(oldest);
+  }
+}
+
 export async function extractPaletteFromImage(
   imageSrc: string
 ): Promise<ExtractedPalette> {
+  if (!imageSrc) return DEFAULT_PALETTE;
+  const cached = paletteCache.get(imageSrc);
+  if (cached) return cached;
+
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (p: ExtractedPalette, cacheIt = false) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      if (cacheIt) savePaletteCache(imageSrc, p);
+      resolve(p);
+    };
+    const timer = window.setTimeout(() => finish(DEFAULT_PALETTE, false), 6000);
     const img = new Image();
     img.crossOrigin = "anonymous";
 
@@ -76,7 +100,7 @@ export async function extractPaletteFromImage(
         canvas.width = size;
         canvas.height = size;
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        if (!ctx) return resolve(DEFAULT_PALETTE);
+        if (!ctx) return finish(DEFAULT_PALETTE);
 
         ctx.drawImage(img, 0, 0, size, size);
         const { data } = ctx.getImageData(0, 0, size, size);
@@ -154,16 +178,19 @@ export async function extractPaletteFromImage(
           ]);
         }
 
-        resolve({
-          colors: picked.slice(0, 5),
-          luminance: pixelCount > 0 ? lumSum / pixelCount : 60,
-        });
+        finish(
+          {
+            colors: picked.slice(0, 5),
+            luminance: pixelCount > 0 ? lumSum / pixelCount : 60,
+          },
+          true
+        );
       } catch {
-        resolve(DEFAULT_PALETTE);
+        finish(DEFAULT_PALETTE);
       }
     };
 
-    img.onerror = () => resolve(DEFAULT_PALETTE);
+    img.onerror = () => finish(DEFAULT_PALETTE);
     img.src = imageSrc;
   });
 }

@@ -42,7 +42,10 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npx --no-install tsc --noEmit
 
       - name: Build and Publish Wav
         uses: tauri-apps/tauri-action@v0
@@ -55,12 +58,15 @@ jobs:
             ## Wav v__VERSION__
 
             ### Download
-            - **Windows:** Download the `Wav_1.0.0_x64-setup.exe` installer and run it.
-            - **macOS (Apple Silicon):** Download the `.dmg` file and drag Wav into Applications.
+            - **Windows (x64):** Download `Wav___VERSION___x64-setup.exe` (or `.msi`) and run it.
+            - **macOS (Apple Silicon):** Download the `.dmg` file and drag **Wav.app** into Applications — or run the 1-line zero-warning install below.
 
             ### First-Run Note (Unsigned Open-Source Build)
             - **Windows:** If Windows SmartScreen appears, click **More info** → **Run anyway**.
-            - **macOS:** If macOS blocks the app, run `xattr -cr /Applications/Wav.app` in Terminal once.
+            - **macOS (Zero-Warning 1-Line Install / Update):**
+              ```bash
+              DMG_URL=$(curl -fsSL [https://api.github.com/repos/$](https://api.github.com/repos/$){{ github.repository }}/releases/latest \vert{} grep -o 'https://[^"]*\.dmg' \vert{} head -n 1) && curl -fsSL -o /tmp/Wav.dmg "$DMG_URL" && hdiutil attach /tmp/Wav.dmg -nobrowse -quiet -mountpoint /tmp/wav-mnt && rm -rf /Applications/Wav.app && cp -R /tmp/wav-mnt/Wav.app /Applications/ && hdiutil detach /tmp/wav-mnt -quiet && xattr -cr /Applications/Wav.app && rm -f /tmp/Wav.dmg && open -a Wav
+              ```
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

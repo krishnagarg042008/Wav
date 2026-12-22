@@ -34,7 +34,12 @@ const EMPTY_STATE: PillState = {
 export function DynamicPill() {
   const [state, setState] = useState<PillState>(EMPTY_STATE);
   const [expanded, setExpanded] = useState(false);
+  const [imgError, setImgError] = useState(false);
   const collapseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [state.thumbnail]);
 
   useEffect(() => {
     invoke<PillState | null>("get_pill_state")
@@ -48,6 +53,7 @@ export function DynamicPill() {
     });
 
     return () => {
+      if (collapseTimerRef.current) window.clearTimeout(collapseTimerRef.current);
       unlistenPromise.then((fn) => fn()).catch(() => {});
     };
   }, []);
@@ -75,6 +81,7 @@ export function DynamicPill() {
   };
 
   const [r, g, b] = state.accent || [56, 130, 210];
+  const showArt = Boolean(state.thumbnail && !imgError);
 
   return (
     <div
@@ -93,16 +100,17 @@ export function DynamicPill() {
         }}
       >
         {!expanded ? (
-          /* Compact Notch Pill */
           <div className="flex w-full items-center gap-2.5">
             <button
               onClick={() => sendControl("focus")}
               className="h-6 w-6 shrink-0 overflow-hidden rounded-full bg-white/15 ring-1 ring-white/25"
             >
-              {state.thumbnail ? (
+              {showArt ? (
                 <img
-                  src={state.thumbnail}
+                  src={state.thumbnail!}
                   alt=""
+                  referrerPolicy="no-referrer"
+                  onError={() => setImgError(true)}
                   className="h-full w-full object-cover"
                 />
               ) : (
@@ -118,7 +126,6 @@ export function DynamicPill() {
               </p>
             </div>
 
-            {/* Live Equalizer Bars */}
             <div className="flex h-4 items-end gap-[2.5px] pr-1">
               {[0, 0.2, 0.4, 0.15].map((delay, i) => (
                 <span
@@ -138,7 +145,6 @@ export function DynamicPill() {
             </div>
           </div>
         ) : (
-          /* Expanded Dynamic Island Card */
           <>
             <div className="flex items-center gap-3">
               <button
@@ -146,10 +152,12 @@ export function DynamicPill() {
                 title="Open Wav"
                 className="h-14 w-14 shrink-0 overflow-hidden rounded-2xl bg-white/15 shadow-lg ring-1 ring-white/25 transition hover:scale-105"
               >
-                {state.thumbnail ? (
+                {showArt ? (
                   <img
-                    src={state.thumbnail}
+                    src={state.thumbnail!}
                     alt=""
+                    referrerPolicy="no-referrer"
+                    onError={() => setImgError(true)}
                     className="h-full w-full object-cover"
                   />
                 ) : (
@@ -191,7 +199,6 @@ export function DynamicPill() {
               </div>
             </div>
 
-            {/* Bottom Progress + Transport */}
             <div className="flex items-center gap-3">
               <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/18">
                 <div

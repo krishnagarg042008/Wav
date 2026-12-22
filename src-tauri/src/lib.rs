@@ -299,7 +299,7 @@ fn ytm_context() -> Value {
 }
 
 async fn ytm_post(endpoint: &str, body: Value) -> Result<Value, String> {
-    let client = reqwest::Client::new();
+    let client = shared_http_client();
     let url = format!(
         "https://music.youtube.com/youtubei/v1/{}?prettyPrint=false",
         endpoint
@@ -317,6 +317,10 @@ async fn ytm_post(endpoint: &str, body: Value) -> Result<Value, String> {
         .send()
         .await
         .map_err(|e| format!("Network error: {}", e))?;
+
+    if !res.status().is_success() {
+        return Err(format!("YT Music HTTP {}", res.status()));
+    }
 
     res.json::<Value>()
         .await
@@ -639,10 +643,16 @@ async fn match_yt_music_track(title: String, artist: String) -> Result<Option<Mu
 #[tauri::command]
 async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
     let trimmed = url.trim();
-    let client = reqwest::Client::new();
+    let parsed_url = tauri::Url::parse(trimmed)
+        .map_err(|_| "Valid playlist URL paste karo.".to_string())?;
+    if parsed_url.scheme() != "https" && parsed_url.scheme() != "http" {
+        return Err("Sirf http/https playlist links supported hain.".to_string());
+    }
+    let host = parsed_url.host_str().unwrap_or("").to_lowercase();
+    let client = shared_http_client();
 
     // 1. YouTube Music / YouTube Playlist
-    if trimmed.contains("youtube.com") || trimmed.contains("youtu.be") {
+    if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be" {
         let list_id = extract_query_param(trimmed, "list")
             .ok_or_else(|| "Valid YouTube / YT Music playlist URL paste karo (list=... missing).".to_string())?;
         let browse_id = if list_id.starts_with("VL") {
@@ -676,7 +686,7 @@ async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
     }
 
     // 2. Spotify Playlist (Public Embed JSON)
-    if trimmed.contains("spotify.com") {
+    if host == "open.spotify.com" || host == "spotify.com" || host.ends_with(".spotify.com") {
         let playlist_id = trimmed
             .split("/playlist/")
             .nth(1)
@@ -685,7 +695,7 @@ async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
             .ok_or_else(|| "Valid Spotify playlist link paste karo (open.spotify.com/playlist/...).".to_string())?;
 
         let embed_url = format!("https://open.spotify.com/embed/playlist/{}", playlist_id);
-        let html = client
+        let html_res = client
             .get(&embed_url)
             .header(
                 "User-Agent",
@@ -693,8 +703,11 @@ async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
             )
             .send()
             .await
-            .map_err(|e| format!("Spotify fetch failed: {}", e))?
-            .text()
+            .map_err(|e| format!("Spotify fetch failed: {}", e))?;
+        if !html_res.status().is_success() {
+            return Err(format!("Spotify HTTP {}", html_res.status()));
+        }
+        let html = html_res.text()
             .await
             .map_err(|e| format!("Spotify read failed: {}", e))?;
 
@@ -741,8 +754,8 @@ async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
     }
 
     // 3. Apple Music Playlist (Public Web Metadata + Serialized Server Data)
-    if trimmed.contains("music.apple.com") {
-        let html = client
+    if host == "music.apple.com" {
+        let html_res = client
             .get(trimmed)
             .header(
                 "User-Agent",
@@ -751,8 +764,11 @@ async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
             .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await
-            .map_err(|e| format!("Apple Music fetch failed: {}", e))?
-            .text()
+            .map_err(|e| format!("Apple Music fetch failed: {}", e))?;
+        if !html_res.status().is_success() {
+            return Err(format!("Apple Music HTTP {}", html_res.status()));
+        }
+        let html = html_res.text()
             .await
             .map_err(|e| format!("Apple Music read failed: {}", e))?;
 
@@ -839,7 +855,7 @@ async fn translate_lyrics(lines: Vec<String>, target: String) -> Result<Vec<Stri
         return Ok(vec![]);
     }
 
-    let client = reqwest::Client::new();
+    let client = shared_http_client();
     let tl = if target == "en" { "en" } else { "hi" };
     let mut output: Vec<String> = Vec::with_capacity(lines.len());
 
@@ -950,11 +966,35 @@ pub struct LyricCandidate {
     pub plain_lyrics: Option<String>,
 }
 
+// WAV_LIB_OPT_V1
+// WAV_LIB_DEEP_FIX
+static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static FAST_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+pub(crate) fn shared_http_client() -> reqwest::Client {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(12))
+                .pool_max_idle_per_host(8)
+                .build()
+                .expect("shared reqwest client init")
+        })
+        .clone()
+}
+
 fn fast_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    FAST_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(5))
+                .pool_max_idle_per_host(8)
+                .build()
+                .unwrap_or_else(|_| shared_http_client())
+        })
+        .clone()
 }
 
 fn url_encode_part(input: &str) -> String {
@@ -1891,7 +1931,10 @@ async fn search_lyrics_candidates(query: String) -> Result<Vec<LyricCandidate>, 
 
 #[tauri::command]
 async fn fetch_image_data_url(url: String) -> Result<String, String> {
-    let client = reqwest::Client::new();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("Unsupported image URL scheme".to_string());
+    }
+    let client = shared_http_client();
     let res = client
         .get(&url)
         .header("User-Agent", "Mozilla/5.0")
@@ -1910,10 +1953,16 @@ async fn fetch_image_data_url(url: String) -> Result<String, String> {
         .unwrap_or("image/jpeg")
         .to_string();
 
+    if res.content_length().unwrap_or(0) > 6_000_000 {
+        return Err("Image too large".to_string());
+    }
     let bytes = res
         .bytes()
         .await
         .map_err(|e| format!("Image read failed: {}", e))?;
+    if bytes.len() > 6_000_000 {
+        return Err("Image too large".to_string());
+    }
 
     let b64 = general_purpose::STANDARD.encode(&bytes);
     Ok(format!("data:{};base64,{}", content_type, b64))
@@ -1929,6 +1978,9 @@ async fn save_poster_png(filename: String, data_url: String) -> Result<String, S
     let bytes = general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("Base64 decode failed: {}", e))?;
+    if bytes.len() > 25_000_000 {
+        return Err("Poster image too large.".to_string());
+    }
 
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map_err(|_| "Could not find home directory".to_string())?;
     let mut dir = PathBuf::from(&home).join("Downloads").join("Wav-Posters");
@@ -1936,7 +1988,7 @@ async fn save_poster_png(filename: String, data_url: String) -> Result<String, S
         dir = PathBuf::from(&home).join("Desktop");
     }
 
-    let safe_name: String = filename
+    let raw_name: String = filename
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -1946,6 +1998,15 @@ async fn save_poster_png(filename: String, data_url: String) -> Result<String, S
             }
         })
         .collect();
+    let cleaned = raw_name.replace("..", "_");
+    let cleaned = cleaned.trim_start_matches('.');
+    let safe_name = if cleaned.is_empty() {
+        "wav-poster.png".to_string()
+    } else if cleaned.to_lowercase().ends_with(".png") {
+        cleaned.to_string()
+    } else {
+        format!("{}.png", cleaned)
+    };
 
     let file_path = dir.join(safe_name);
     fs::write(&file_path, bytes).map_err(|e| format!("File write failed: {}", e))?;
@@ -2070,6 +2131,8 @@ const YT_ENGINE_HTML: &str = r##"<!doctype html>
       } catch (e) {}
     }
 
+    var lastCt = -1;
+    var lastSt = -1;
     function startPolling() {
       if (progTimer) clearInterval(progTimer);
       progTimer = setInterval(function () {
@@ -2079,14 +2142,20 @@ const YT_ENGINE_HTML: &str = r##"<!doctype html>
           if (st !== 1 && st !== 2 && st !== 3) return;
           var ct = player.getCurrentTime() || 0;
           var dur = player.getDuration() || 0;
+          if (st !== 1 && Math.abs(ct - lastCt) < 0.08 && st === lastSt) return;
+          if (Math.abs(ct - lastCt) < 0.06 && st === lastSt) return;
+          lastCt = ct;
+          lastSt = st;
           sendEvent({ type: "progress", currentTime: ct, duration: dur });
         } catch (e) {}
-      }, 120);
+      }, 250);
     }
 
     window.__dhwaveCmd = function (d) {
       if (!d || !d.cmd) return;
       if (d.cmd === "load" && d.videoId) {
+        lastCt = -1;
+        lastSt = -1;
         if (ready && player && player.loadVideoById) {
           player.loadVideoById(d.videoId);
         } else {
@@ -2094,8 +2163,11 @@ const YT_ENGINE_HTML: &str = r##"<!doctype html>
         }
       } else if (d.cmd === "play" && ready && player) {
         player.playVideo();
-      } else if (d.cmd === "pause" && ready && player) {
-        player.pauseVideo();
+      } else if (d.cmd === "pause") {
+        pendingId = null;
+        if (ready && player && player.pauseVideo) {
+          player.pauseVideo();
+        }
       } else if (d.cmd === "seek" && ready && player) {
         player.seekTo(Number(d.time) || 0, true);
       } else if (d.cmd === "volume") {
@@ -2160,48 +2232,59 @@ fn start_yt_engine_server(app: AppHandle) -> u16 {
             let app_clone = app.clone();
             std::thread::spawn(move || {
                 let mut stream = stream;
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
-                let mut raw = Vec::with_capacity(2048);
-                let mut buf = [0u8; 2048];
-                let mut header_end: Option<usize> = None;
-                let mut content_len: usize = 0;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                let _ = stream.set_nodelay(true);
+                let mut raw = Vec::with_capacity(4096);
+                let mut buf = [0u8; 4096];
 
                 loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            raw.extend_from_slice(&buf[..n]);
-                            if header_end.is_none() {
-                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                    header_end = Some(pos + 4);
-                                    let hdr = String::from_utf8_lossy(&raw[..pos]);
-                                    for line in hdr.lines() {
-                                        if let Some((k, v)) = line.split_once(':') {
-                                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                                content_len = v.trim().parse().unwrap_or(0);
-                                            }
-                                        }
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    let mut wants_close = false;
+
+                    loop {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    let kt = k.trim();
+                                    let vt = v.trim();
+                                    if kt.eq_ignore_ascii_case("content-length") {
+                                        content_len = vt.parse().unwrap_or(0);
+                                    } else if kt.eq_ignore_ascii_case("connection")
+                                        && vt.eq_ignore_ascii_case("close")
+                                    {
+                                        wants_close = true;
                                     }
                                 }
                             }
-                            if let Some(he) = header_end {
-                                if raw.len() >= he + content_len {
-                                    break;
-                                }
-                            }
-                            if raw.len() > 65536 {
+                            if raw.len() >= pos + 4 + content_len {
                                 break;
                             }
                         }
-                        Err(_) => break,
-                    }
-                }
 
-                let req_text = String::from_utf8_lossy(&raw);
-                if req_text.starts_with("POST /event") {
-                    if let Some(he) = header_end {
-                        let body = &raw[he..raw.len().min(he + content_len)];
-                        if let Ok(val) = serde_json::from_slice::<Value>(body) {
+                        if raw.len() > 65536 {
+                            return;
+                        }
+
+                        match stream.read(&mut buf) {
+                            Ok(0) => return,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                            Err(_) => return,
+                        }
+                    }
+
+                    let he = match header_end {
+                        Some(x) => x,
+                        None => return,
+                    };
+                    let req_head = String::from_utf8_lossy(&raw[..he]).into_owned();
+                    let body = raw[he..he + content_len].to_vec();
+                    raw.drain(..he + content_len);
+
+                    if req_head.starts_with("POST /event") {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                             if val.get("type").and_then(|t| t.as_str()) == Some("ready") {
                                 if let Some(st) = app_clone.try_state::<YtEngineState>() {
                                     if let Ok(mut g) = st.0.lock() {
@@ -2211,18 +2294,27 @@ fn start_yt_engine_server(app: AppHandle) -> u16 {
                             }
                             let _ = app_clone.emit("dhwave-yt-event", val);
                         }
+                        let resp = if wants_close {
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15\r\n\r\n{}"
+                        };
+                        if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+                            return;
+                        }
+                        if wants_close {
+                            return;
+                        }
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                            YT_ENGINE_HTML.len(),
+                            YT_ENGINE_HTML
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        return;
                     }
-                    let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                    let _ = stream.write_all(ok.as_bytes());
-                    let _ = stream.flush();
-                } else {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
-                        YT_ENGINE_HTML.len(),
-                        YT_ENGINE_HTML
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
                 }
             });
         }
@@ -2260,6 +2352,7 @@ fn yt_command(
 pub fn run() {
     let media_port = library_offline::start_media_server();
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .manage(library_offline::MediaServerPort(media_port))
         .manage(SharedPillState(Mutex::new(None)))
         .manage(YtEngineState(Mutex::new(false)))
@@ -2330,7 +2423,8 @@ pub fn run() {
             library_offline::cache_track_offline,
             library_offline::remove_offline_track,
             jam_relay::jam_publish,
-            jam_relay::jam_poll
+            jam_relay::jam_poll,
+            library_offline::inspect_audio_files
         ])
         .run(tauri::generate_context!())
         .expect("error while running Wav");

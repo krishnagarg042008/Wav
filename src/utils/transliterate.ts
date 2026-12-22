@@ -38,7 +38,7 @@ const GUR_CONSONANTS: Record<string, string> = {
   "ਤ": "t", "ਥ": "th", "ਦ": "d", "ਧ": "dh", "ਨ": "n",
   "ਪ": "p", "ਫ": "ph", "ਬ": "b", "ਭ": "bh", "ਮ": "m",
   "ਯ": "y", "ਰ": "r", "ਲ": "l", "ਵ": "v", "ਸ਼": "sh",
-  "ਸ": "s", "ਹ": "h", "ੜ": "r", "ਜ਼": "z", "ਫ਼": "f", "ਖ਼": "kh", "ਗ़": "gh",
+  "ਸ": "s", "ਹ": "h", "ੜ": "r", "ਜ਼": "z", "ਫ਼": "f", "ਖ਼": "kh", "ਗ਼": "gh",
 };
 
 export function hasDevanagari(text: string): boolean {

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   Clock,
@@ -28,6 +28,12 @@ export function WrappedPanel({
   onReset,
   onReplayTrack,
 }: WrappedPanelProps) {
+  const [confirmReset, setConfirmReset] = useState(false);
+  useEffect(() => {
+    if (!confirmReset) return;
+    const t = window.setTimeout(() => setConfirmReset(false), 3200);
+    return () => window.clearTimeout(t);
+  }, [confirmReset]);
   const topTracks = useMemo(
     () =>
       Object.values(data.tracks)
@@ -86,11 +92,22 @@ export function WrappedPanel({
           </h2>
         </div>
         <button
-          onClick={onReset}
-          className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/80 transition hover:bg-white/20"
+          onClick={() => {
+            if (!confirmReset) {
+              setConfirmReset(true);
+              return;
+            }
+            setConfirmReset(false);
+            onReset();
+          }}
+          className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+            confirmReset
+              ? "border-red-400/50 bg-red-500/25 text-red-100"
+              : "border-white/15 bg-white/[0.08] text-white/80 hover:bg-white/20"
+          }`}
         >
           <RotateCcw className="h-3.5 w-3.5" />
-          <span>Reset Stats</span>
+          <span>{confirmReset ? "Click Again to Wipe" : "Reset Stats"}</span>
         </button>
       </div>
 

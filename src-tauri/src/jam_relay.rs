@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -7,6 +8,26 @@ pub struct JamEnvelope {
     pub id: String,
     pub message: String,
     pub time: i64,
+}
+
+static JAM_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn jam_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = JAM_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(6))
+        .pool_max_idle_per_host(2)
+        .http1_only()
+        .user_agent("Wav-Jam/1.1.2")
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+    let _ = JAM_CLIENT.set(built);
+    JAM_CLIENT
+        .get()
+        .ok_or_else(|| "HTTP client init failed".to_string())
 }
 
 fn sanitize_topic(topic: &str) -> String {
@@ -35,16 +56,11 @@ pub async fn jam_publish(topic: String, payload: String) -> Result<(), String> {
         return Err("Invalid room code.".to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
-
+    let client = jam_client()?;
     let url = format!("https://ntfy.sh/{}", safe_topic);
     let res = client
         .post(&url)
         .header("Content-Type", "text/plain; charset=utf-8")
-        .header("User-Agent", "Wav-Jam/1.1")
         .body(payload)
         .send()
         .await
@@ -69,15 +85,13 @@ pub async fn jam_poll(topic: String, since: String) -> Result<Vec<JamEnvelope>, 
     }
     let safe_since = sanitize_since(&since);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
-
-    let url = format!("https://ntfy.sh/{}/json?poll=1&since={}", safe_topic, safe_since);
+    let client = jam_client()?;
+    let url = format!(
+        "https://ntfy.sh/{}/json?poll=1&since={}",
+        safe_topic, safe_since
+    );
     let res = client
         .get(&url)
-        .header("User-Agent", "Wav-Jam/1.1")
         .send()
         .await
         .map_err(|e| format!("Relay unreachable: {}", e))?;
@@ -103,8 +117,16 @@ pub async fn jam_poll(topic: String, since: String) -> Result<Vec<JamEnvelope>, 
         }
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
             if v.get("event").and_then(|e| e.as_str()) == Some("message") {
-                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let message = v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let id = v
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let message = v
+                    .get("message")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let time = v.get("time").and_then(|x| x.as_i64()).unwrap_or(0);
                 if !id.is_empty() && !message.is_empty() {
                     out.push(JamEnvelope { id, message, time });

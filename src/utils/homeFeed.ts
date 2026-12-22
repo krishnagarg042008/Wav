@@ -102,45 +102,45 @@ export async function buildDynamicHomeFeed(): Promise<HomeSection[]> {
   const sections: HomeSection[] = [];
   const usedIds = new Set<string>();
 
-  // 1. Taste-Based Section (Built dynamically from your Wrapped listening history!)
   const wrapped = loadWrapped();
   const ytHistory = Object.values(wrapped.tracks)
     .filter((t) => t.key.startsWith("yt:"))
     .sort((a, b) => b.lastPlayed - a.lastPlayed);
 
-  if (ytHistory.length > 0) {
-    // Pick a random seed from top 5 recent/favorite tracks so every refresh feels fresh
-    const pool = ytHistory.slice(0, Math.min(5, ytHistory.length));
-    const seed = pool[Math.floor(Math.random() * pool.length)];
-    const seedId = seed.key.slice(3);
+  const seed =
+    ytHistory.length > 0
+      ? ytHistory[Math.floor(Math.random() * Math.min(5, ytHistory.length))]
+      : null;
 
-    try {
-      const radio = await invoke<RawMusicTrack[]>("get_up_next", {
-        videoId: seedId,
+  const tod = getTimeOfDayConfig();
+  const todQuery = tod.queries[Math.floor(Math.random() * tod.queries.length)];
+  const randomQuery =
+    DISCOVERY_POOLS[Math.floor(Math.random() * DISCOVERY_POOLS.length)];
+
+  const [tasteRes, todRes, discRes, homeRes] = await Promise.allSettled([
+    seed
+      ? invoke<RawMusicTrack[]>("get_up_next", { videoId: seed.key.slice(3) })
+      : Promise.resolve<RawMusicTrack[]>([]),
+    invoke<RawMusicTrack[]>("search_yt_music", { query: todQuery }),
+    invoke<RawMusicTrack[]>("search_yt_music", { query: randomQuery }),
+    invoke<RawMusicTrack[]>("get_yt_music_home"),
+  ]);
+
+  if (seed && tasteRes.status === "fulfilled" && tasteRes.value.length > 0) {
+    const clean = shuffle(dedupe(tasteRes.value, usedIds)).slice(0, 10);
+    clean.forEach((t) => usedIds.add(t.id));
+    if (clean.length > 0) {
+      sections.push({
+        id: "taste-mix",
+        eyebrow: `Inspired by ${seed.artist}`,
+        title: `More Like "${seed.title}"`,
+        tracks: clean,
       });
-      const clean = shuffle(dedupe(radio, usedIds)).slice(0, 10);
-      clean.forEach((t) => usedIds.add(t.id));
-      if (clean.length > 0) {
-        sections.push({
-          id: "taste-mix",
-          eyebrow: `Inspired by ${seed.artist}`,
-          title: `More Like "${seed.title}"`,
-          tracks: clean,
-        });
-      }
-    } catch {
-      // fall through to discovery
     }
   }
 
-  // 2. Time-of-Day Rotating Section
-  const tod = getTimeOfDayConfig();
-  const todQuery = tod.queries[Math.floor(Math.random() * tod.queries.length)];
-  try {
-    const res = await invoke<RawMusicTrack[]>("search_yt_music", {
-      query: todQuery,
-    });
-    const clean = shuffle(dedupe(res, usedIds)).slice(0, 10);
+  if (todRes.status === "fulfilled" && todRes.value.length > 0) {
+    const clean = shuffle(dedupe(todRes.value, usedIds)).slice(0, 10);
     clean.forEach((t) => usedIds.add(t.id));
     if (clean.length > 0) {
       sections.push({
@@ -150,34 +150,20 @@ export async function buildDynamicHomeFeed(): Promise<HomeSection[]> {
         tracks: clean,
       });
     }
-  } catch {
-    // ignore
   }
 
-  // 3. Fresh Discovery Quick Picks (Shuffled random discovery query + YT Music home)
-  const randomQuery =
-    DISCOVERY_POOLS[Math.floor(Math.random() * DISCOVERY_POOLS.length)];
-  try {
-    const [discRes, homeRes] = await Promise.allSettled([
-      invoke<RawMusicTrack[]>("search_yt_music", { query: randomQuery }),
-      invoke<RawMusicTrack[]>("get_yt_music_home"),
-    ]);
+  const combined: RawMusicTrack[] = [];
+  if (discRes.status === "fulfilled") combined.push(...discRes.value);
+  if (homeRes.status === "fulfilled") combined.push(...homeRes.value);
 
-    const combined: RawMusicTrack[] = [];
-    if (discRes.status === "fulfilled") combined.push(...discRes.value);
-    if (homeRes.status === "fulfilled") combined.push(...homeRes.value);
-
-    const clean = shuffle(dedupe(combined, usedIds)).slice(0, 10);
-    if (clean.length > 0) {
-      sections.push({
-        id: "quick-picks",
-        eyebrow: "Fresh Every Time",
-        title: "Quick Picks",
-        tracks: clean,
-      });
-    }
-  } catch {
-    // ignore
+  const cleanQuick = shuffle(dedupe(combined, usedIds)).slice(0, 10);
+  if (cleanQuick.length > 0) {
+    sections.push({
+      id: "quick-picks",
+      eyebrow: "Fresh Every Time",
+      title: "Quick Picks",
+      tracks: cleanQuick,
+    });
   }
 
   return sections;

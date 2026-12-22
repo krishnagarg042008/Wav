@@ -8,9 +8,11 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, Wry};
 
 // =========================================================
@@ -19,6 +21,8 @@ use tauri::{AppHandle, Emitter, Manager, State, Wry};
 
 thread_local! {
     static MEDIA_CONTROLS: RefCell<Option<MediaControls>> = const { RefCell::new(None) };
+    static LAST_META_KEY: RefCell<String> = const { RefCell::new(String::new()) };
+    static LAST_PLAY_STATE: RefCell<(String, bool, f64)> = const { RefCell::new((String::new(), false, -10.0)) };
 }
 
 pub fn init_media_controls(app: &tauri::App) {
@@ -67,12 +71,14 @@ pub fn init_media_controls(app: &tauri::App) {
 }
 
 // =========================================================
-// 2. MENU BAR / SYSTEM TRAY
+// 2. MENU BAR / SYSTEM TRAY (deduped updates)
 // =========================================================
 
 pub struct TrayMenuState {
     pub now_playing: MenuItem<Wry>,
     pub play_pause: MenuItem<Wry>,
+    last_label: Mutex<String>,
+    last_playing: Mutex<Option<bool>>,
 }
 
 pub fn init_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -106,6 +112,8 @@ pub fn init_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Erro
     app.manage(TrayMenuState {
         now_playing,
         play_pause,
+        last_label: Mutex::new("Wav — Idle".to_string()),
+        last_playing: Mutex::new(None),
     });
 
     let mut builder = TrayIconBuilder::with_id("wav-tray")
@@ -194,7 +202,6 @@ pub fn update_os_media(
     tray_state: State<TrayMenuState>,
     payload: MediaSyncPayload,
 ) {
-    // 1. Update Menu Bar / System Tray
     let label = if payload.title.trim().is_empty() {
         "Wav — Idle".to_string()
     } else if payload.artist.trim().is_empty() {
@@ -207,15 +214,26 @@ pub fn update_os_media(
             raw
         }
     };
-    let _ = tray_state.now_playing.set_text(&label);
-    let _ = tray_state
-        .play_pause
-        .set_text(if payload.is_playing { "Pause" } else { "Play" });
-    if let Some(tray) = app.tray_by_id("wav-tray") {
-        let _ = tray.set_tooltip(Some(format!("Wav · {}", label)));
+
+    if let Ok(mut prev) = tray_state.last_label.lock() {
+        if *prev != label {
+            *prev = label.clone();
+            let _ = tray_state.now_playing.set_text(&label);
+            if let Some(tray) = app.tray_by_id("wav-tray") {
+                let _ = tray.set_tooltip(Some(format!("Wav · {}", label)));
+            }
+        }
     }
 
-    // 2. Update OS Control Center / Lock Screen / SMTC on main thread
+    if let Ok(mut prev_p) = tray_state.last_playing.lock() {
+        if *prev_p != Some(payload.is_playing) {
+            *prev_p = Some(payload.is_playing);
+            let _ = tray_state
+                .play_pause
+                .set_text(if payload.is_playing { "Pause" } else { "Play" });
+        }
+    }
+
     let _ = app.run_on_main_thread(move || {
         MEDIA_CONTROLS.with(|cell| {
             if let Some(controls) = cell.borrow_mut().as_mut() {
@@ -229,48 +247,82 @@ pub fn update_os_media(
                     .as_deref()
                     .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
 
-                let _ = controls.set_metadata(MediaMetadata {
-                    title: if payload.title.is_empty() {
-                        None
+                let meta_key = format!(
+                    "{}|{}|{}|{}|{}",
+                    payload.title,
+                    payload.artist,
+                    payload.album,
+                    cover.unwrap_or(""),
+                    payload.duration.round() as i64
+                );
+
+                let should_update_meta = LAST_META_KEY.with(|k| {
+                    let mut guard = k.borrow_mut();
+                    if *guard != meta_key {
+                        *guard = meta_key.clone();
+                        true
                     } else {
-                        Some(payload.title.as_str())
-                    },
-                    artist: if payload.artist.is_empty() {
-                        None
-                    } else {
-                        Some(payload.artist.as_str())
-                    },
-                    album: if payload.album.is_empty() {
-                        None
-                    } else {
-                        Some(payload.album.as_str())
-                    },
-                    cover_url: cover,
-                    duration: dur,
+                        false
+                    }
                 });
 
-                let pos = if payload.position >= 0.0 && payload.position.is_finite() {
-                    Some(MediaPosition(Duration::from_secs_f64(payload.position)))
-                } else {
-                    None
-                };
+                if should_update_meta {
+                    let _ = controls.set_metadata(MediaMetadata {
+                        title: if payload.title.is_empty() {
+                            None
+                        } else {
+                            Some(payload.title.as_str())
+                        },
+                        artist: if payload.artist.is_empty() {
+                            None
+                        } else {
+                            Some(payload.artist.as_str())
+                        },
+                        album: if payload.album.is_empty() {
+                            None
+                        } else {
+                            Some(payload.album.as_str())
+                        },
+                        cover_url: cover,
+                        duration: dur,
+                    });
+                }
 
-                let playback = if payload.title.is_empty() {
-                    MediaPlayback::Stopped
-                } else if payload.is_playing {
-                    MediaPlayback::Playing { progress: pos }
-                } else {
-                    MediaPlayback::Paused { progress: pos }
-                };
+                let should_update_pb = LAST_PLAY_STATE.with(|s| {
+                    let mut guard = s.borrow_mut();
+                    let changed = guard.0 != payload.title
+                        || guard.1 != payload.is_playing
+                        || (payload.position - guard.2).abs() >= 3.5;
+                    if changed {
+                        *guard = (payload.title.clone(), payload.is_playing, payload.position);
+                    }
+                    changed
+                });
 
-                let _ = controls.set_playback(playback);
+                if should_update_pb {
+                    let pos = if payload.position >= 0.0 && payload.position.is_finite() {
+                        Some(MediaPosition(Duration::from_secs_f64(payload.position)))
+                    } else {
+                        None
+                    };
+
+                    let playback = if payload.title.is_empty() {
+                        MediaPlayback::Stopped
+                    } else if payload.is_playing {
+                        MediaPlayback::Playing { progress: pos }
+                    } else {
+                        MediaPlayback::Paused { progress: pos }
+                    };
+
+                    let _ = controls.set_playback(playback);
+                }
             }
         });
     });
 }
 
 // =========================================================
-// 3. PURE-RUST DISCORD RICH PRESENCE (Listening Type 2)
+// 3. PURE-RUST DISCORD RICH PRESENCE (with reconnect backoff)
 // =========================================================
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -383,6 +435,9 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
     std::thread::spawn(move || {
         let mut conn: Option<IpcStream> = None;
         let mut active_client_id = String::new();
+        let mut last_fail: Option<Instant> = None;
+        let mut failed_cid = String::new();
+        let mut last_title = String::new();
         let mut nonce: u64 = 1;
 
         while let Ok(cmd) = rx.recv() {
@@ -424,9 +479,26 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
                         continue;
                     }
 
+                    let title_changed = last_title != p.title;
+                    last_title = p.title.clone();
+
                     if conn.is_none() || active_client_id != cid {
+                        if !title_changed && failed_cid == cid {
+                            if let Some(ts) = last_fail {
+                                if ts.elapsed() < Duration::from_secs(30) {
+                                    continue;
+                                }
+                            }
+                        }
                         conn = connect_discord(&cid);
                         active_client_id = cid.clone();
+                        if conn.is_none() {
+                            failed_cid = cid;
+                            last_fail = Some(Instant::now());
+                            continue;
+                        } else {
+                            last_fail = None;
+                        }
                     }
 
                     if let Some(ref mut stream) = conn {
@@ -481,6 +553,8 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
                             || read_ipc_frame(stream).is_err()
                         {
                             conn = None;
+                            failed_cid = cid;
+                            last_fail = Some(Instant::now());
                         }
                     }
                 }
@@ -506,7 +580,7 @@ pub fn clear_discord_rpc(state: State<DiscordRpcState>) {
 }
 
 // =========================================================
-// 4. NATIVE IN-APP AUTO-UPDATER (GitHub Releases)
+// 4. NATIVE IN-APP AUTO-UPDATER (non-blocking + atomic swap)
 // =========================================================
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -522,14 +596,8 @@ pub struct UpdateInfo {
 fn parse_semver(v: &str) -> (u64, u64, u64) {
     let clean = v.trim().trim_start_matches('v').trim_start_matches('V');
     let mut parts = clean.split('.');
-    let major = parts
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let minor = parts
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let patch = parts
         .next()
         .and_then(|s| s.split('-').next().and_then(|n| n.parse::<u64>().ok()))
@@ -540,15 +608,9 @@ fn parse_semver(v: &str) -> (u64, u64, u64) {
 #[tauri::command]
 pub async fn check_for_update() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::shared_http_client();
 
-    let repos = [
-        "krishnagarg042008/dhwave",
-        "krishnagarg042008/wav",
-    ];
+    let repos = ["krishnagarg042008/dhwave", "krishnagarg042008/wav"];
 
     let mut release: Option<Value> = None;
     for repo in repos {
@@ -627,12 +689,17 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
 
 #[tauri::command]
 pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<String, String> {
+    if !download_url.starts_with("https://") {
+        return Err("Invalid update URL.".to_string());
+    }
+
     let _ = app.emit(
         "wav-update-progress",
         json!({ "status": "Downloading update...", "percent": 15 }),
     );
 
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
@@ -651,7 +718,8 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
     let bytes = res
         .bytes()
         .await
-        .map_err(|e| format!("Failed reading update file: {}", e))?;
+        .map_err(|e| format!("Failed reading update file: {}", e))?
+        .to_vec();
 
     let _ = app.emit(
         "wav-update-progress",
@@ -660,113 +728,152 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
 
     #[cfg(target_os = "macos")]
     {
-        let dmg_path = PathBuf::from("/tmp/Wav-update.dmg");
-        let mnt_path = PathBuf::from("/tmp/wav-update-mnt");
-        std::fs::write(&dmg_path, &bytes).map_err(|e| format!("Write DMG failed: {}", e))?;
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            let dmg_path = PathBuf::from("/tmp/Wav-update.dmg");
+            let mnt_path = PathBuf::from("/tmp/wav-update-mnt");
+            std::fs::write(&dmg_path, &bytes).map_err(|e| format!("Write DMG failed: {}", e))?;
 
-        let _ = std::process::Command::new("hdiutil")
-            .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
-            .status();
-
-        let attach = std::process::Command::new("hdiutil")
-            .args([
-                "attach",
-                "/tmp/Wav-update.dmg",
-                "-nobrowse",
-                "-quiet",
-                "-mountpoint",
-                "/tmp/wav-update-mnt",
-            ])
-            .status()
-            .map_err(|e| format!("hdiutil attach failed: {}", e))?;
-
-        if !attach.success() {
-            return Err("Could not mount update DMG.".to_string());
-        }
-
-        let mut app_bundle: Option<PathBuf> = None;
-        if let Ok(entries) = std::fs::read_dir(&mnt_path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("app") {
-                    app_bundle = Some(p);
-                    break;
-                }
-            }
-        }
-
-        let src_app = app_bundle.ok_or_else(|| {
             let _ = std::process::Command::new("hdiutil")
                 .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
                 .status();
-            "No .app found inside update DMG.".to_string()
-        })?;
 
-        let target_app = PathBuf::from("/Applications/Wav.app");
-        let _ = std::fs::remove_dir_all(&target_app);
+            let attach = std::process::Command::new("hdiutil")
+                .args([
+                    "attach",
+                    "/tmp/Wav-update.dmg",
+                    "-nobrowse",
+                    "-quiet",
+                    "-mountpoint",
+                    "/tmp/wav-update-mnt",
+                ])
+                .status()
+                .map_err(|e| format!("hdiutil attach failed: {}", e))?;
 
-        let cp = std::process::Command::new("cp")
-            .args([
-                "-R",
-                src_app.to_string_lossy().as_ref(),
-                target_app.to_string_lossy().as_ref(),
-            ])
-            .status()
-            .map_err(|e| format!("Install copy failed: {}", e))?;
+            if !attach.success() {
+                let _ = std::fs::remove_file(&dmg_path);
+                return Err("Could not mount update DMG.".to_string());
+            }
 
-        let _ = std::process::Command::new("hdiutil")
-            .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
-            .status();
-        let _ = std::fs::remove_file(&dmg_path);
+            let mut app_bundle: Option<PathBuf> = None;
+            if let Ok(entries) = std::fs::read_dir(&mnt_path) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("app") {
+                        app_bundle = Some(p);
+                        break;
+                    }
+                }
+            }
 
-        if !cp.success() {
-            return Err("Could not copy Wav.app into /Applications.".to_string());
-        }
+            let src_app = match app_bundle {
+                Some(p) => p,
+                None => {
+                    let _ = std::process::Command::new("hdiutil")
+                        .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
+                        .status();
+                    let _ = std::fs::remove_file(&dmg_path);
+                    return Err("No .app found inside update DMG.".to_string());
+                }
+            };
 
-        let _ = std::process::Command::new("xattr")
-            .args(["-cr", "/Applications/Wav.app"])
-            .status();
+            let target_app = PathBuf::from("/Applications/Wav.app");
+            let staging_app = PathBuf::from("/Applications/Wav.app.new");
+            let backup_app = PathBuf::from("/Applications/Wav.app.bak");
 
-        let _ = app.emit(
-            "wav-update-progress",
-            json!({ "status": "Relaunching Wav...", "percent": 100 }),
-        );
+            let _ = std::fs::remove_dir_all(&staging_app);
+            let _ = std::fs::remove_dir_all(&backup_app);
 
-        let _ = std::process::Command::new("open")
-            .args(["-n", "/Applications/Wav.app"])
-            .spawn();
+            let cp = std::process::Command::new("cp")
+                .args([
+                    "-R",
+                    src_app.to_string_lossy().as_ref(),
+                    staging_app.to_string_lossy().as_ref(),
+                ])
+                .status()
+                .map_err(|e| format!("Install copy failed: {}", e))?;
 
-        let handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
-            handle.exit(0);
-        });
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
+                .status();
+            let _ = std::fs::remove_file(&dmg_path);
 
-        Ok("Updated and relaunching Wav!".to_string())
+            if !cp.success() || !staging_app.is_dir() {
+                let _ = std::fs::remove_dir_all(&staging_app);
+                return Err("Could not copy Wav.app into /Applications.".to_string());
+            }
+
+            let had_old = target_app.exists();
+            if had_old {
+                if let Err(e) = std::fs::rename(&target_app, &backup_app) {
+                    let _ = std::fs::remove_dir_all(&staging_app);
+                    return Err(format!("Could not prepare update swap: {}", e));
+                }
+            }
+
+            if let Err(e) = std::fs::rename(&staging_app, &target_app) {
+                if had_old {
+                    let _ = std::fs::rename(&backup_app, &target_app);
+                }
+                let _ = std::fs::remove_dir_all(&staging_app);
+                return Err(format!("Could not finalize update swap: {}", e));
+            }
+
+            if had_old {
+                let _ = std::fs::remove_dir_all(&backup_app);
+            }
+
+            let _ = std::process::Command::new("xattr")
+                .args(["-cr", "/Applications/Wav.app"])
+                .status();
+
+            let _ = app_clone.emit(
+                "wav-update-progress",
+                json!({ "status": "Relaunching Wav...", "percent": 100 }),
+            );
+
+            let _ = std::process::Command::new("open")
+                .args(["-n", "/Applications/Wav.app"])
+                .spawn();
+
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                app_clone.exit(0);
+            });
+
+            Ok("Updated and relaunching Wav!".to_string())
+        })
+        .await
+        .map_err(|e| format!("Update task error: {}", e))?
     }
 
     #[cfg(target_os = "windows")]
     {
-        let temp_dir = std::env::temp_dir();
-        let exe_path = temp_dir.join("Wav-update-setup.exe");
-        std::fs::write(&exe_path, &bytes).map_err(|e| format!("Write installer failed: {}", e))?;
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            let temp_dir = std::env::temp_dir();
+            let exe_path = temp_dir.join("Wav-update-setup.exe");
+            std::fs::write(&exe_path, &bytes)
+                .map_err(|e| format!("Write installer failed: {}", e))?;
 
-        let _ = app.emit(
-            "wav-update-progress",
-            json!({ "status": "Launching installer...", "percent": 100 }),
-        );
+            let _ = app_clone.emit(
+                "wav-update-progress",
+                json!({ "status": "Launching installer...", "percent": 100 }),
+            );
 
-        std::process::Command::new(&exe_path)
-            .spawn()
-            .map_err(|e| format!("Could not start installer: {}", e))?;
+            std::process::Command::new(&exe_path)
+                .spawn()
+                .map_err(|e| format!("Could not start installer: {}", e))?;
 
-        let handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
-            handle.exit(0);
-        });
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                app_clone.exit(0);
+            });
 
-        Ok("Installer launched!".to_string())
+            Ok("Installer launched!".to_string())
+        })
+        .await
+        .map_err(|e| format!("Update task error: {}", e))?
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

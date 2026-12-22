@@ -7,10 +7,14 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, State};
 use walkdir::WalkDir;
 
 pub struct MediaServerPort(pub u16);
+
+static OFFLINE_INDEX_LOCK: Mutex<()> = Mutex::new(());
+static YTDLP_CACHE: OnceLock<(String, Option<String>)> = OnceLock::new();
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ScannedLocalTrack {
@@ -44,6 +48,17 @@ pub struct YtdlpStatus {
     pub installed: bool,
     pub path: Option<String>,
     pub version: Option<String>,
+}
+
+fn quiet_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
 }
 
 fn is_allowed_audio_ext(path: &Path) -> bool {
@@ -81,6 +96,11 @@ pub fn make_stream_url(port: u16, file_path: &str) -> String {
     format!("http://127.0.0.1:{}/media?p={}", port, encoded)
 }
 
+pub fn make_cover_url(port: u16, file_path: &str) -> String {
+    let encoded = general_purpose::URL_SAFE_NO_PAD.encode(file_path.as_bytes());
+    format!("http://127.0.0.1:{}/cover?p={}", port, encoded)
+}
+
 fn format_duration_sec(sec: u64) -> String {
     let m = sec / 60;
     let s = sec % 60;
@@ -88,7 +108,7 @@ fn format_duration_sec(sec: u64) -> String {
 }
 
 // =========================================================
-// 1. LOCAL HTTP RANGE MEDIA SERVER (Local FLAC + Offline Cache)
+// 1. LOCAL HTTP RANGE MEDIA + COVER SERVER
 // =========================================================
 
 pub fn start_media_server() -> u16 {
@@ -129,6 +149,7 @@ fn handle_media_request(mut stream: std::net::TcpStream) -> std::io::Result<()> 
         return Ok(());
     }
 
+    let is_cover = target.starts_with("/cover?");
     let encoded_path = target
         .split("?p=")
         .nth(1)
@@ -149,6 +170,35 @@ fn handle_media_request(mut stream: std::net::TcpStream) -> std::io::Result<()> 
         return Ok(());
     }
 
+    if is_cover {
+        if let Ok(tagged) = lofty::read_from_path(&path) {
+            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                if let Some(pic) = tag.pictures().first() {
+                    let data = pic.data();
+                    if !data.is_empty() && data.len() <= 6_000_000 {
+                        let mime = pic
+                            .mime_type()
+                            .map(|m| m.as_str())
+                            .unwrap_or("image/jpeg");
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                            mime,
+                            data.len()
+                        );
+                        stream.write_all(header.as_bytes())?;
+                        if method != "HEAD" {
+                            stream.write_all(data)?;
+                        }
+                        let _ = stream.flush();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        return Ok(());
+    }
+
     let mut file = File::open(&path)?;
     let total_len = file.metadata()?.len();
     let mime = mime_for_audio(&path);
@@ -164,12 +214,22 @@ fn handle_media_request(mut stream: std::net::TcpStream) -> std::io::Result<()> 
                     let mut r = spec.split('-');
                     let s_str = r.next().unwrap_or("").trim();
                     let e_str = r.next().unwrap_or("").trim();
-                    if let Ok(s) = s_str.parse::<u64>() {
-                        range_start = s.min(total_len.saturating_sub(1));
-                        has_range = true;
-                    }
-                    if let Ok(e) = e_str.parse::<u64>() {
-                        range_end = e.min(total_len.saturating_sub(1));
+                    if s_str.is_empty() && !e_str.is_empty() {
+                        if let Ok(suffix) = e_str.parse::<u64>() {
+                            if total_len > 0 && suffix > 0 {
+                                range_start = total_len.saturating_sub(suffix);
+                                range_end = total_len - 1;
+                                has_range = true;
+                            }
+                        }
+                    } else {
+                        if let Ok(s) = s_str.parse::<u64>() {
+                            range_start = s.min(total_len.saturating_sub(1));
+                            has_range = true;
+                        }
+                        if let Ok(e) = e_str.parse::<u64>() {
+                            range_end = e.min(total_len.saturating_sub(1));
+                        }
                     }
                 }
             }
@@ -219,57 +279,61 @@ fn handle_media_request(mut stream: std::net::TcpStream) -> std::io::Result<()> 
 }
 
 // =========================================================
-// 2. LOCAL MUSIC FOLDER AUTO-SCANNER
+// 2. LOCAL MUSIC FOLDER AUTO-SCANNER (non-blocking)
 // =========================================================
 
 #[tauri::command]
 pub async fn pick_music_folder() -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = Command::new("osascript")
-            .args([
-                "-e",
-                "try",
-                "-e",
-                "POSIX path of (choose folder with prompt \"Select your local music folder for Wav\")",
-                "-e",
-                "on error",
-                "-e",
-                "return \"\"",
-                "-e",
-                "end try",
-            ])
-            .output()
-            .map_err(|e| format!("Folder dialog failed: {}", e))?;
+    tauri::async_runtime::spawn_blocking(|| -> Result<Option<String>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("osascript")
+                .args([
+                    "-e",
+                    "try",
+                    "-e",
+                    "POSIX path of (choose folder with prompt \"Select your local music folder for Wav\")",
+                    "-e",
+                    "on error",
+                    "-e",
+                    "return \"\"",
+                    "-e",
+                    "end try",
+                ])
+                .output()
+                .map_err(|e| format!("Folder dialog failed: {}", e))?;
 
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if p.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(p))
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if p.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(p))
+            }
         }
-    }
 
-    #[cfg(target_os = "windows")]
-    {
-        let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select your local music folder for Wav'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", ps_script])
-            .output()
-            .map_err(|e| format!("Folder dialog failed: {}", e))?;
+        #[cfg(target_os = "windows")]
+        {
+            let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select your local music folder for Wav'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
+            let out = quiet_command("powershell")
+                .args(["-NoProfile", "-STA", "-Command", ps_script])
+                .output()
+                .map_err(|e| format!("Folder dialog failed: {}", e))?;
 
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if p.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(p))
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if p.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(p))
+            }
         }
-    }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        Ok(None)
-    }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| format!("Folder picker task error: {}", e))?
 }
 
 #[tauri::command]
@@ -291,106 +355,105 @@ pub async fn scan_local_music_folder(
     port_state: State<'_, MediaServerPort>,
 ) -> Result<Vec<ScannedLocalTrack>, String> {
     let port = port_state.0;
-    let dir = PathBuf::from(folder.trim());
-    if !dir.is_dir() {
-        return Err("Folder exist nahi karta.".to_string());
-    }
-
-    let mut tracks: Vec<ScannedLocalTrack> = Vec::new();
-
-    for entry in WalkDir::new(&dir)
-        .follow_links(false)
-        .max_depth(6)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if tracks.len() >= 400 {
-            break;
-        }
-        let path = entry.path();
-        if !path.is_file() || !is_allowed_audio_ext(path) {
-            continue;
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<ScannedLocalTrack>, String> {
+        let dir = PathBuf::from(folder.trim());
+        if !dir.is_dir() {
+            return Err("Folder exist nahi karta.".to_string());
         }
 
-        let file_str = path.to_string_lossy().to_string();
-        let fallback_title = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown Track")
-            .to_string();
-        let format = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("AUDIO")
-            .to_uppercase();
+        let mut tracks: Vec<ScannedLocalTrack> = Vec::new();
 
-        let mut title = fallback_title;
-        let mut artist = "Local Library".to_string();
-        let mut album = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Local Music")
-            .to_string();
-        let mut duration_sec: u64 = 0;
-        let mut cover_data_url: Option<String> = None;
+        for entry in WalkDir::new(&dir)
+            .follow_links(false)
+            .max_depth(6)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if tracks.len() >= 400 {
+                break;
+            }
+            let path = entry.path();
+            if !path.is_file() || !is_allowed_audio_ext(path) {
+                continue;
+            }
 
-        if let Ok(tagged) = lofty::read_from_path(path) {
-            duration_sec = tagged.properties().duration().as_secs();
-            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                if let Some(t) = tag.title() {
-                    let clean = t.trim();
-                    if !clean.is_empty() {
-                        title = clean.to_string();
+            let file_str = path.to_string_lossy().to_string();
+            let fallback_title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Unknown Track")
+                .to_string();
+            let format = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("AUDIO")
+                .to_uppercase();
+
+            let mut title = fallback_title;
+            let mut artist = "Local Library".to_string();
+            let mut album = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Local Music")
+                .to_string();
+            let mut duration_sec: u64 = 0;
+            let mut cover_data_url: Option<String> = None;
+
+            if let Ok(tagged) = lofty::read_from_path(path) {
+                duration_sec = tagged.properties().duration().as_secs();
+                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                    if let Some(t) = tag.title() {
+                        let clean = t.trim();
+                        if !clean.is_empty() {
+                            title = clean.to_string();
+                        }
                     }
-                }
-                if let Some(a) = tag.artist() {
-                    let clean = a.trim();
-                    if !clean.is_empty() {
-                        artist = clean.to_string();
+                    if let Some(a) = tag.artist() {
+                        let clean = a.trim();
+                        if !clean.is_empty() {
+                            artist = clean.to_string();
+                        }
                     }
-                }
-                if let Some(al) = tag.album() {
-                    let clean = al.trim();
-                    if !clean.is_empty() {
-                        album = clean.to_string();
+                    if let Some(al) = tag.album() {
+                        let clean = al.trim();
+                        if !clean.is_empty() {
+                            album = clean.to_string();
+                        }
                     }
-                }
-                if let Some(pic) = tag.pictures().first() {
-                    if pic.data().len() <= 800_000 {
-                        let mime = pic
-                            .mime_type()
-                            .map(|m| m.as_str())
-                            .unwrap_or("image/jpeg");
-                        let b64 = general_purpose::STANDARD.encode(pic.data());
-                        cover_data_url = Some(format!("data:{};base64,{}", mime, b64));
+                    if let Some(pic) = tag.pictures().first() {
+                        if !pic.data().is_empty() && pic.data().len() <= 6_000_000 {
+                            cover_data_url = Some(make_cover_url(port, &file_str));
+                        }
                     }
                 }
             }
+
+            tracks.push(ScannedLocalTrack {
+                path: file_str.clone(),
+                stream_url: make_stream_url(port, &file_str),
+                title,
+                artist,
+                album,
+                duration_sec,
+                duration_text: if duration_sec > 0 {
+                    format_duration_sec(duration_sec)
+                } else {
+                    String::new()
+                },
+                format,
+                cover_data_url,
+            });
         }
 
-        tracks.push(ScannedLocalTrack {
-            path: file_str.clone(),
-            stream_url: make_stream_url(port, &file_str),
-            title,
-            artist,
-            album,
-            duration_sec,
-            duration_text: if duration_sec > 0 {
-                format_duration_sec(duration_sec)
-            } else {
-                String::new()
-            },
-            format,
-            cover_data_url,
-        });
-    }
-
-    tracks.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-    Ok(tracks)
+        tracks.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        Ok(tracks)
+    })
+    .await
+    .map_err(|e| format!("Scan task error: {}", e))?
 }
 
 // =========================================================
-// 3. SMART OFFLINE CACHE (Hybrid yt-dlp Vault)
+// 3. SMART OFFLINE CACHE (non-blocking yt-dlp Vault)
 // =========================================================
 
 fn offline_cache_dir() -> Result<PathBuf, String> {
@@ -429,7 +492,7 @@ fn find_ytdlp_binary() -> Option<String> {
     let candidates = vec!["yt-dlp".to_string()];
 
     for bin in candidates {
-        if let Ok(out) = Command::new(&bin).arg("--version").output() {
+        if let Ok(out) = quiet_command(&bin).arg("--version").output() {
             if out.status.success() {
                 return Some(bin);
             }
@@ -438,14 +501,27 @@ fn find_ytdlp_binary() -> Option<String> {
     None
 }
 
+fn resolve_ytdlp() -> Option<(String, Option<String>)> {
+    if let Some(cached) = YTDLP_CACHE.get() {
+        let abs = Path::new(&cached.0).is_absolute();
+        if !abs || Path::new(&cached.0).is_file() {
+            return Some(cached.clone());
+        }
+    }
+    let bin = find_ytdlp_binary()?;
+    let ver = quiet_command(&bin)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let _ = YTDLP_CACHE.set((bin.clone(), ver.clone()));
+    Some((bin, ver))
+}
+
 #[tauri::command]
 pub fn check_ytdlp_status() -> YtdlpStatus {
-    if let Some(bin) = find_ytdlp_binary() {
-        let ver = Command::new(&bin)
-            .arg("--version")
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    if let Some((bin, ver)) = resolve_ytdlp() {
         YtdlpStatus {
             installed: true,
             path: Some(bin),
@@ -501,117 +577,146 @@ pub async fn cache_track_offline(
     thumbnail: Option<String>,
 ) -> Result<OfflineTrackEntry, String> {
     let port = port_state.0;
-    let dir = offline_cache_dir()?;
-    let safe_id: String = yt_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    if safe_id.is_empty() {
-        return Err("Invalid track ID.".to_string());
-    }
-
-    // Return instantly if already cached
-    let mut index = load_offline_index(&dir);
-    if let Some(existing) = index.iter().find(|e| e.yt_id == safe_id && PathBuf::from(&e.file_path).is_file()) {
-        let mut cloned = existing.clone();
-        cloned.stream_url = make_stream_url(port, &cloned.file_path);
-        return Ok(cloned);
-    }
-
-    let bin = find_ytdlp_binary().ok_or_else(|| {
-        #[cfg(target_os = "macos")]
-        {
-            "Offline audio caching ke liye yt-dlp chahiye. Terminal me run karo: brew install yt-dlp".to_string()
+    tauri::async_runtime::spawn_blocking(move || -> Result<OfflineTrackEntry, String> {
+        let dir = offline_cache_dir()?;
+        let safe_id: String = yt_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_id.is_empty() {
+            return Err("Invalid track ID.".to_string());
         }
-        #[cfg(target_os = "windows")]
+
         {
-            "Offline audio caching ke liye yt-dlp chahiye. Terminal me run karo: winget install yt-dlp.yt-dlp".to_string()
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            "yt-dlp install karo offline audio caching ke liye.".to_string()
-        }
-    })?;
-
-    let _ = app.emit(
-        "wav-offline-status",
-        json!({ "ytId": safe_id, "status": "downloading" }),
-    );
-
-    let out_tmpl = dir
-        .join(format!("{}.%(ext)s", safe_id))
-        .to_string_lossy()
-        .to_string();
-    let yt_url = format!("https://www.youtube.com/watch?v={}", safe_id);
-
-    let status = Command::new(&bin)
-        .args([
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
-            "--no-playlist",
-            "--no-warnings",
-            "-o",
-            &out_tmpl,
-            &yt_url,
-        ])
-        .output()
-        .map_err(|e| format!("yt-dlp run failed: {}", e))?;
-
-    if !status.status.success() {
-        let err = String::from_utf8_lossy(&status.stderr);
-        return Err(format!("Offline cache failed: {}", err.lines().next().unwrap_or("yt-dlp error")));
-    }
-
-    let mut found_file: Option<PathBuf> = None;
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.file_stem().and_then(|s| s.to_str()) == Some(safe_id.as_str())
-                && is_allowed_audio_ext(&p)
+            let _guard = OFFLINE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let index = load_offline_index(&dir);
+            if let Some(existing) = index
+                .iter()
+                .find(|e| e.yt_id == safe_id && PathBuf::from(&e.file_path).is_file())
             {
-                found_file = Some(p);
-                break;
+                let mut cloned = existing.clone();
+                cloned.stream_url = make_stream_url(port, &cloned.file_path);
+                return Ok(cloned);
             }
         }
-    }
 
-    let audio_path = found_file.ok_or_else(|| "Downloaded audio file not found.".to_string())?;
-    let size_bytes = fs::metadata(&audio_path).map(|m| m.len()).unwrap_or(0);
-    let size_mb = ((size_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
-    let file_str = audio_path.to_string_lossy().to_string();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        let (bin, _) = resolve_ytdlp().ok_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                "Offline audio caching ke liye yt-dlp chahiye (~/.local/bin/yt-dlp ya brew install yt-dlp)."
+                    .to_string()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "Offline audio caching ke liye yt-dlp chahiye (winget install yt-dlp.yt-dlp)."
+                    .to_string()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                "yt-dlp install karo offline audio caching ke liye.".to_string()
+            }
+        })?;
 
-    let entry = OfflineTrackEntry {
-        yt_id: safe_id.clone(),
-        title,
-        artist,
-        album,
-        duration_text,
-        thumbnail,
-        file_path: file_str.clone(),
-        stream_url: make_stream_url(port, &file_str),
-        size_mb,
-        cached_at: now,
-    };
+        let _ = app.emit(
+            "wav-offline-status",
+            json!({ "ytId": safe_id, "status": "downloading" }),
+        );
 
-    index.retain(|e| e.yt_id != safe_id);
-    index.insert(0, entry.clone());
-    save_offline_index(&dir, &index)?;
+        let out_tmpl = dir
+            .join(format!("{}.%(ext)s", safe_id))
+            .to_string_lossy()
+            .to_string();
+        let yt_url = format!("https://www.youtube.com/watch?v={}", safe_id);
 
-    let _ = app.emit(
-        "wav-offline-status",
-        json!({ "ytId": safe_id, "status": "done" }),
-    );
+        let status = quiet_command(&bin)
+            .args([
+                "-f",
+                "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+                "--no-playlist",
+                "--no-warnings",
+                "-o",
+                &out_tmpl,
+                &yt_url,
+            ])
+            .output()
+            .map_err(|e| format!("yt-dlp run failed: {}", e))?;
 
-    Ok(entry)
+        if !status.status.success() {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with(&format!("{}.", safe_id)) && name.ends_with(".part") {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+            let err = String::from_utf8_lossy(&status.stderr);
+            return Err(format!(
+                "Offline cache failed: {}",
+                err.lines().next().unwrap_or("yt-dlp error")
+            ));
+        }
+
+        let mut found_file: Option<PathBuf> = None;
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.file_stem().and_then(|s| s.to_str()) == Some(safe_id.as_str())
+                    && is_allowed_audio_ext(&p)
+                {
+                    found_file = Some(p);
+                    break;
+                }
+            }
+        }
+
+        let audio_path =
+            found_file.ok_or_else(|| "Downloaded audio file not found.".to_string())?;
+        let size_bytes = fs::metadata(&audio_path).map(|m| m.len()).unwrap_or(0);
+        let size_mb = ((size_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
+        let file_str = audio_path.to_string_lossy().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let entry = OfflineTrackEntry {
+            yt_id: safe_id.clone(),
+            title,
+            artist,
+            album,
+            duration_text,
+            thumbnail,
+            file_path: file_str.clone(),
+            stream_url: make_stream_url(port, &file_str),
+            size_mb,
+            cached_at: now,
+        };
+
+        {
+            let _guard = OFFLINE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = load_offline_index(&dir);
+            index.retain(|e| e.yt_id != safe_id);
+            index.insert(0, entry.clone());
+            save_offline_index(&dir, &index)?;
+        }
+
+        let _ = app.emit(
+            "wav-offline-status",
+            json!({ "ytId": safe_id, "status": "done" }),
+        );
+
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| format!("Cache task error: {}", e))?
 }
 
 #[tauri::command]
 pub fn remove_offline_track(yt_id: String) -> Result<(), String> {
     let dir = offline_cache_dir()?;
+    let _guard = OFFLINE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut index = load_offline_index(&dir);
     for e in index.iter().filter(|e| e.yt_id == yt_id) {
         let _ = fs::remove_file(&e.file_path);
@@ -619,4 +724,115 @@ pub fn remove_offline_track(yt_id: String) -> Result<(), String> {
     index.retain(|e| e.yt_id != yt_id);
     save_offline_index(&dir, &index)?;
     Ok(())
+}
+
+
+#[tauri::command]
+pub async fn inspect_audio_files(
+    paths: Vec<String>,
+    port_state: State<'_, MediaServerPort>,
+) -> Result<Vec<ScannedLocalTrack>, String> {
+    let port = port_state.0;
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<ScannedLocalTrack>, String> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for raw in paths {
+            let p = PathBuf::from(raw.trim());
+            if p.is_file() && is_allowed_audio_ext(&p) {
+                candidates.push(p);
+            } else if p.is_dir() {
+                for entry in WalkDir::new(&p)
+                    .follow_links(false)
+                    .max_depth(4)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                {
+                    if candidates.len() >= 200 {
+                        break;
+                    }
+                    let ep = entry.path();
+                    if ep.is_file() && is_allowed_audio_ext(ep) {
+                        candidates.push(ep.to_path_buf());
+                    }
+                }
+            }
+            if candidates.len() >= 200 {
+                break;
+            }
+        }
+
+        let mut tracks: Vec<ScannedLocalTrack> = Vec::new();
+        for path in candidates {
+            let file_str = path.to_string_lossy().to_string();
+            let fallback_title = path
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or("Unknown Track")
+                .to_string();
+            let format = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or("AUDIO")
+                .to_uppercase();
+
+            let mut title = fallback_title;
+            let mut artist = "Local File".to_string();
+            let mut album = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Dropped Music")
+                .to_string();
+            let mut duration_sec: u64 = 0;
+            let mut cover_data_url: Option<String> = None;
+
+            if let Ok(tagged) = lofty::read_from_path(&path) {
+                duration_sec = tagged.properties().duration().as_secs();
+                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                    if let Some(t) = tag.title() {
+                        let clean = t.trim();
+                        if !clean.is_empty() {
+                            title = clean.to_string();
+                        }
+                    }
+                    if let Some(a) = tag.artist() {
+                        let clean = a.trim();
+                        if !clean.is_empty() {
+                            artist = clean.to_string();
+                        }
+                    }
+                    if let Some(al) = tag.album() {
+                        let clean = al.trim();
+                        if !clean.is_empty() {
+                            album = clean.to_string();
+                        }
+                    }
+                    if let Some(pic) = tag.pictures().first() {
+                        if !pic.data().is_empty() && pic.data().len() <= 6_000_000 {
+                            cover_data_url = Some(make_cover_url(port, &file_str));
+                        }
+                    }
+                }
+            }
+
+            tracks.push(ScannedLocalTrack {
+                path: file_str.clone(),
+                stream_url: make_stream_url(port, &file_str),
+                title,
+                artist,
+                album,
+                duration_sec,
+                duration_text: if duration_sec > 0 {
+                    format_duration_sec(duration_sec)
+                } else {
+                    String::new()
+                },
+                format,
+                cover_data_url,
+            });
+        }
+
+        Ok(tracks)
+    })
+    .await
+    .map_err(|e| format!("Inspect task error: {}", e))?
 }
