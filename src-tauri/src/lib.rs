@@ -1,3 +1,4 @@
+mod jam_relay;
 mod library_offline;
 mod native_features;
 use base64::{engine::general_purpose, Engine as _};
@@ -2327,7 +2328,9 @@ pub fn run() {
             library_offline::check_ytdlp_status,
             library_offline::list_offline_tracks,
             library_offline::cache_track_offline,
-            library_offline::remove_offline_track
+            library_offline::remove_offline_track,
+            jam_relay::jam_publish,
+            jam_relay::jam_poll
         ])
         .run(tauri::generate_context!())
         .expect("error while running Wav");

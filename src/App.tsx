@@ -62,7 +62,7 @@ import {
   OfflineTrackEntry,
   ScannedLocalTrack,
 } from "./components/LocalLibraryPanel";
-import { JamChatMessage, JamRoomPanel } from "./components/JamRoomPanel";
+import { JamChatMessage, JamPeer, JamRoomPanel } from "./components/JamRoomPanel";
 import { SettingsModal, UpdateInfo } from "./components/SettingsModal";
 // WAV_V110_WIRED
 import {
@@ -259,8 +259,11 @@ export default function App() {
   const [jamUserName, setJamUserName] = useState<string>(() => {
     try { return localStorage.getItem("wav_jam_name_v1") || "Listener"; } catch { return "Listener"; }
   });
-  const [jamPeers, setJamPeers] = useState<string[]>([]);
+  const [jamPeers, setJamPeers] = useState<JamPeer[]>([]);
   const [jamMessages, setJamMessages] = useState<JamChatMessage[]>([]);
+  const [jamStatus, setJamStatus] = useState<"idle" | "connecting" | "connected" | "error">("idle");
+  const [jamError, setJamError] = useState<string | null>(null);
+  const [jamHostTrackTitle, setJamHostTrackTitle] = useState<string | null>(null);
 
   const [query, setQuery] = useState("");
   const [sugOpen, setSugOpen] = useState(false);
@@ -341,7 +344,12 @@ export default function App() {
   const handleSeekRef = useRef<(sec: number) => void>(() => {});
   const handleTogglePillRef = useRef<() => void>(() => {});
   const crossfadeLockRef = useRef<string | null>(null);
-  const jamEventSourceRef = useRef<EventSource | null>(null);
+  const jamPollTimerRef = useRef<number | null>(null);
+  const jamPollBusyRef = useRef(false);
+  const jamLastIdRef = useRef<string | null>(null);
+  const jamSeenIdsRef = useRef<Set<string>>(new Set());
+  const jamPeersMapRef = useRef<Map<string, JamPeer & { lastSeen: number }>>(new Map());
+  const jamPendingSyncRef = useRef<{ ytId: string; time: number; isPlaying: boolean; attempts: number } | null>(null);
   const jamClientIdRef = useRef<string>("wav-" + Math.random().toString(36).slice(2, 9));
   const jamStateRef = useRef<{
     code: string | null;
@@ -1031,23 +1039,50 @@ export default function App() {
     showToast(`Saved ${queue.length} songs to "${name}"`);
   };
 
-  // Real-Time Jam Room (Listen Together via HTTPS SSE relay)
+  // Real-Time Jam Room (Rust-backed ntfy relay — CORS/WKWebView safe + heartbeat + replay)
+  const jamTopicFromCode = (code: string) =>
+    `wav_jam_${code.toLowerCase().replace(/[^a-z0-9_-]/g, "")}`;
+
+  const syncJamPeersUI = () => {
+    const now = Date.now();
+    for (const [cid, p] of jamPeersMapRef.current.entries()) {
+      if (now - p.lastSeen > 22000) {
+        jamPeersMapRef.current.delete(cid);
+      }
+    }
+    setJamPeers(
+      Array.from(jamPeersMapRef.current.values()).map(({ clientId, name, role }) => ({
+        clientId,
+        name,
+        role,
+      }))
+    );
+  };
+
   const publishJamEvent = async (code: string, data: Record<string, any>) => {
     try {
-      await fetch(`https://ntfy.sh/wav_jam_${code.toLowerCase().replace(/[^a-z0-9_-]/g, "")}`, {
-        method: "POST",
-        body: JSON.stringify({ ...data, clientId: jamClientIdRef.current }),
+      await invoke("jam_publish", {
+        topic: jamTopicFromCode(code),
+        payload: JSON.stringify({
+          ...data,
+          clientId: jamClientIdRef.current,
+          sentAt: data.sentAt ?? Date.now(),
+        }),
       });
-    } catch {}
+    } catch (err) {
+      setJamStatus("error");
+      setJamError(String(err));
+    }
   };
 
   const broadcastHostSync = (overrideCode?: string) => {
     const st = jamStateRef.current;
     const code = overrideCode || st.code;
-    if (!code || !st.track || st.track.source !== "ytmusic" || !st.track.ytId) return;
+    if (!code || !st.track || !st.track.ytId) return;
     publishJamEvent(code, {
       type: "sync",
       sender: st.userName || "Host",
+      role: "host",
       track: {
         ytId: st.track.ytId,
         title: st.track.title,
@@ -1062,78 +1097,163 @@ export default function App() {
     });
   };
 
-  const connectJamRoom = (code: string, role: "host" | "guest") => {
-    if (jamEventSourceRef.current) {
-      jamEventSourceRef.current.close();
-      jamEventSourceRef.current = null;
+  const applyGuestSync = (msg: any) => {
+    if (!msg?.track?.ytId) return;
+    setJamHostTrackTitle(msg.track.title || null);
+    const lag = msg.isPlaying
+      ? Math.min(8, Math.max(0, (Date.now() - (msg.sentAt || Date.now())) / 1000))
+      : 0;
+    const targetSec = Math.max(0, (Number(msg.time) || 0) + lag);
+    const cur = jamStateRef.current.track;
+
+    if (!cur || cur.ytId !== msg.track.ytId) {
+      const syncedTrack: Track = {
+        uid: `jam-${msg.track.ytId}-${Date.now()}`,
+        source: "ytmusic",
+        ytId: msg.track.ytId,
+        title: msg.track.title,
+        artist: msg.track.artist,
+        album: msg.track.album,
+        durationText: msg.track.durationText,
+        thumbnail: msg.track.thumbnail,
+      };
+      jamPendingSyncRef.current = {
+        ytId: msg.track.ytId,
+        time: targetSec,
+        isPlaying: Boolean(msg.isPlaying),
+        attempts: 0,
+      };
+      setQueue([syncedTrack]);
+      setCurrentIndex(0);
+    } else {
+      if (Math.abs(jamStateRef.current.time - targetSec) > 2.2) {
+        handleSeekRef.current(targetSec);
+      }
+      if (jamStateRef.current.playing !== Boolean(msg.isPlaying)) {
+        setPlaybackRef.current(Boolean(msg.isPlaying));
+      }
     }
+  };
+
+  const pollJamOnce = async (cleanCode: string) => {
+    if (jamPollBusyRef.current) return;
+    jamPollBusyRef.current = true;
+    try {
+      const since = jamLastIdRef.current || "10m";
+      const items = await invoke<{ id: string; message: string; time: number }[]>("jam_poll", {
+        topic: jamTopicFromCode(cleanCode),
+        since,
+      });
+
+      setJamStatus("connected");
+      setJamError(null);
+
+      let latestSync: any = null;
+      let peersChanged = false;
+
+      for (const item of items) {
+        jamLastIdRef.current = item.id;
+        if (jamSeenIdsRef.current.has(item.id)) continue;
+        jamSeenIdsRef.current.add(item.id);
+        if (jamSeenIdsRef.current.size > 300) {
+          jamSeenIdsRef.current.clear();
+          jamSeenIdsRef.current.add(item.id);
+        }
+
+        try {
+          const msg = JSON.parse(item.message);
+          if (!msg || !msg.clientId || msg.clientId === jamClientIdRef.current) continue;
+
+          if (msg.type === "leave") {
+            jamPeersMapRef.current.delete(msg.clientId);
+            peersChanged = true;
+            setJamMessages((m) => [
+              ...m.slice(-40),
+              { id: item.id, sender: "System", text: `${msg.sender || "Someone"} left the room`, ts: Date.now() },
+            ]);
+            continue;
+          }
+
+          const peerRole: "host" | "guest" = msg.role === "host" ? "host" : "guest";
+          jamPeersMapRef.current.set(msg.clientId, {
+            clientId: msg.clientId,
+            name: msg.sender || "Listener",
+            role: peerRole,
+            lastSeen: Date.now(),
+          });
+          peersChanged = true;
+
+          if (msg.type === "join") {
+            if (Date.now() - (msg.sentAt || Date.now()) < 60000) {
+              setJamMessages((m) => [
+                ...m.slice(-40),
+                { id: item.id, sender: "System", text: `${msg.sender || "Listener"} joined the Jam Room`, ts: Date.now() },
+              ]);
+            }
+            if (jamStateRef.current.role === "host") {
+              publishJamEvent(cleanCode, {
+                type: "ping",
+                sender: jamStateRef.current.userName || "Host",
+                role: "host",
+              });
+              broadcastHostSync(cleanCode);
+            }
+          } else if (msg.type === "chat" && msg.text) {
+            setJamMessages((m) => [
+              ...m.slice(-40),
+              { id: item.id, sender: msg.sender || "Friend", text: String(msg.text), ts: Date.now() },
+            ]);
+          } else if (msg.type === "sync" && jamStateRef.current.role === "guest") {
+            latestSync = msg;
+          }
+        } catch {}
+      }
+
+      if (peersChanged) syncJamPeersUI();
+      if (latestSync && Date.now() - (latestSync.sentAt || Date.now()) < 180000) {
+        applyGuestSync(latestSync);
+      }
+    } catch (err) {
+      setJamStatus("error");
+      setJamError(String(err));
+    } finally {
+      jamPollBusyRef.current = false;
+    }
+  };
+
+  const stopJamPolling = () => {
+    if (jamPollTimerRef.current !== null) {
+      window.clearInterval(jamPollTimerRef.current);
+      jamPollTimerRef.current = null;
+    }
+  };
+
+  const connectJamRoom = (code: string, role: "host" | "guest") => {
+    stopJamPolling();
     const clean = code.toUpperCase().trim();
-    const topic = `wav_jam_${clean.toLowerCase().replace(/[^a-z0-9_-]/g, "")}`;
+    jamLastIdRef.current = null;
+    jamSeenIdsRef.current = new Set();
+    jamPeersMapRef.current = new Map();
+    jamPendingSyncRef.current = null;
     setJamRoomCode(clean);
     setJamRole(role);
     setJamPeers([]);
     setJamMessages([]);
+    setJamHostTrackTitle(null);
+    setJamStatus("connecting");
+    setJamError(null);
 
-    const es = new EventSource(`https://ntfy.sh/${topic}/sse`);
-    jamEventSourceRef.current = es;
+    const sender = jamUserName || (role === "host" ? "Host" : "Guest");
+    pollJamOnce(clean).then(() => {
+      publishJamEvent(clean, { type: "join", sender, role });
+      if (role === "host") broadcastHostSync(clean);
+    });
 
-    es.onmessage = (ev) => {
-      try {
-        const envelope = JSON.parse(ev.data);
-        if (envelope.event !== "message" || !envelope.message) return;
-        const msg = JSON.parse(envelope.message);
-        if (!msg || msg.clientId === jamClientIdRef.current) return;
+    jamPollTimerRef.current = window.setInterval(() => {
+      pollJamOnce(clean);
+    }, 1200);
 
-        if (msg.type === "join") {
-          setJamPeers((p) => (p.includes(msg.sender) ? p : [...p, msg.sender]));
-          setJamMessages((m) => [
-            ...m.slice(-40),
-            { id: String(Date.now() + Math.random()), sender: "System", text: `${msg.sender} joined the Jam Room`, ts: Date.now() },
-          ]);
-          if (jamStateRef.current.role === "host") {
-            broadcastHostSync(clean);
-          }
-        } else if (msg.type === "chat") {
-          setJamPeers((p) => (p.includes(msg.sender) ? p : [...p, msg.sender]));
-          setJamMessages((m) => [
-            ...m.slice(-40),
-            { id: String(Date.now() + Math.random()), sender: msg.sender, text: msg.text, ts: Date.now() },
-          ]);
-        } else if (msg.type === "sync" && jamStateRef.current.role === "guest" && msg.track?.ytId) {
-          setJamPeers((p) => (p.includes(msg.sender) ? p : [...p, msg.sender]));
-          const lag = msg.isPlaying ? Math.max(0, (Date.now() - (msg.sentAt || Date.now())) / 1000) : 0;
-          const targetSec = (Number(msg.time) || 0) + lag;
-          const cur = jamStateRef.current.track;
-
-          if (!cur || cur.ytId !== msg.track.ytId) {
-            const syncedTrack: Track = {
-              uid: `jam-${msg.track.ytId}-${Date.now()}`,
-              source: "ytmusic",
-              ytId: msg.track.ytId,
-              title: msg.track.title,
-              artist: msg.track.artist,
-              album: msg.track.album,
-              durationText: msg.track.durationText,
-              thumbnail: msg.track.thumbnail,
-            };
-            setQueue([syncedTrack]);
-            setCurrentIndex(0);
-            setTimeout(() => {
-              handleSeekRef.current(targetSec);
-              if (!msg.isPlaying) setPlaybackRef.current(false);
-            }, 1300);
-          } else {
-            if (Math.abs(jamStateRef.current.time - targetSec) > 1.8) {
-              handleSeekRef.current(targetSec);
-            }
-            setPlaybackRef.current(Boolean(msg.isPlaying));
-          }
-        }
-      } catch {}
-    };
-
-    publishJamEvent(clean, { type: "join", sender: jamUserName || "Listener" });
-    showToast(role === "host" ? `Jam Room ${clean} live!` : `Joined Jam Room ${clean}!`);
+    showToast(role === "host" ? `Jam Room ${clean} live!` : `Joining Jam Room ${clean}...`);
   };
 
   const handleCreateJamRoom = () => {
@@ -1144,13 +1264,22 @@ export default function App() {
   };
 
   const handleLeaveJamRoom = () => {
-    if (jamEventSourceRef.current) {
-      jamEventSourceRef.current.close();
-      jamEventSourceRef.current = null;
+    if (jamRoomCode) {
+      publishJamEvent(jamRoomCode, {
+        type: "leave",
+        sender: jamUserName || "Listener",
+        role: jamRole || "guest",
+      });
     }
+    stopJamPolling();
+    jamPeersMapRef.current = new Map();
+    jamPendingSyncRef.current = null;
     setJamRoomCode(null);
     setJamRole(null);
     setJamPeers([]);
+    setJamHostTrackTitle(null);
+    setJamStatus("idle");
+    setJamError(null);
     showToast("Left Jam Room");
   };
 
@@ -1159,22 +1288,75 @@ export default function App() {
     const sender = jamUserName || "You";
     setJamMessages((m) => [
       ...m.slice(-40),
-      { id: String(Date.now()), sender, text, ts: Date.now() },
+      { id: `local-${Date.now()}`, sender, text, ts: Date.now() },
     ]);
-    publishJamEvent(jamRoomCode, { type: "chat", sender, text });
+    publishJamEvent(jamRoomCode, {
+      type: "chat",
+      sender,
+      role: jamRole || "guest",
+      text,
+    });
   };
+
+  // Presence heartbeat + periodic host sync
+  useEffect(() => {
+    if (!jamRoomCode || !jamRole) return;
+    const id = window.setInterval(() => {
+      const st = jamStateRef.current;
+      if (!st.code || !st.role) return;
+      publishJamEvent(st.code, {
+        type: "ping",
+        sender: st.userName || "Listener",
+        role: st.role,
+      });
+      if (st.role === "host" && st.track?.ytId) {
+        broadcastHostSync(st.code);
+      }
+      syncJamPeersUI();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [jamRoomCode, jamRole]);
+
+  // Reliable guest seek/play retry after new YT track loads
+  useEffect(() => {
+    if (!jamRoomCode || jamRole !== "guest") return;
+    const id = window.setInterval(() => {
+      const pending = jamPendingSyncRef.current;
+      if (!pending) return;
+      const cur = jamStateRef.current.track;
+      if (!cur || cur.ytId !== pending.ytId) return;
+      pending.attempts += 1;
+      if (pending.isPlaying) {
+        pending.time += 0.9;
+        if (pending.attempts === 1 || pending.attempts === 3) {
+          setPlaybackRef.current(true);
+        }
+        if (Math.abs(jamStateRef.current.time - pending.time) > 2.2 && pending.attempts >= 2) {
+          handleSeekRef.current(pending.time);
+          jamPendingSyncRef.current = null;
+        } else if (pending.attempts >= 6) {
+          jamPendingSyncRef.current = null;
+        }
+      } else {
+        handleSeekRef.current(pending.time);
+        setPlaybackRef.current(false);
+        if (pending.attempts >= 2) jamPendingSyncRef.current = null;
+      }
+    }, 900);
+    return () => window.clearInterval(id);
+  }, [jamRoomCode, jamRole]);
 
   // Auto-broadcast when host switches track or toggles play/pause
   useEffect(() => {
     if (jamRole === "host" && jamRoomCode && currentTrack?.ytId) {
-      const id = setTimeout(() => broadcastHostSync(), 450);
-      return () => clearTimeout(id);
+      const id = window.setTimeout(() => broadcastHostSync(), 450);
+      return () => window.clearTimeout(id);
     }
   }, [jamRole, jamRoomCode, currentTrack?.uid, isPlaying]);
 
   useEffect(() => {
     return () => {
-      if (jamEventSourceRef.current) jamEventSourceRef.current.close();
+      stopJamPolling();
     };
   }, []);
 
@@ -2399,7 +2581,10 @@ export default function App() {
                   setUserName={setJamUserName}
                   peers={jamPeers}
                   messages={jamMessages}
+                  status={jamStatus}
+                  errorMsg={jamError}
                   currentTrackTitle={currentTrack?.title}
+                  hostTrackTitle={jamHostTrackTitle || undefined}
                   onCreateRoom={handleCreateJamRoom}
                   onJoinRoom={(code) => connectJamRoom(code, "guest")}
                   onLeaveRoom={handleLeaveJamRoom}
