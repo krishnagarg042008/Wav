@@ -62,13 +62,21 @@ function LiquidKineticLine({
   text,
   startTime,
   endTime,
-  smoothTime,
+  anchorTimeRef,
+  anchorPerfRef,
+  syncOffset,
+  currentTime,
+  clockRunning,
   large,
 }: {
   text: string;
   startTime: number;
   endTime: number;
-  smoothTime: number;
+  anchorTimeRef: { current: number };
+  anchorPerfRef: { current: number };
+  syncOffset: number;
+  currentTime: number;
+  clockRunning: boolean;
   large?: boolean;
 }) {
   const wordTiming = useMemo(() => {
@@ -84,9 +92,60 @@ function LiquidKineticLine({
     });
   }, [text]);
 
-  const effectiveSpan = Math.max(0.7, Math.min(endTime - startTime, 8.5));
-  const rawProgress = (smoothTime - startTime) / effectiveSpan;
-  const lineProgress = Math.max(0, Math.min(1, rawProgress));
+  const wrapRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const fillRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const lastPctsRef = useRef<number[]>([]);
+
+  const applyProgress = (nowSec: number) => {
+    const effectiveSpan = Math.max(0.7, Math.min(endTime - startTime, 8.5));
+    const lineProgress = Math.max(0, Math.min(1, (nowSec - startTime) / effectiveSpan));
+    for (let i = 0; i < wordTiming.length; i++) {
+      const fillEl = fillRefs.current[i];
+      const wrapEl = wrapRefs.current[i];
+      if (!fillEl || !wrapEl) continue;
+      const { start, end } = wordTiming[i];
+      const span = Math.max(0.01, end - start);
+      const fill = Math.max(0, Math.min(1, (lineProgress - start) / span));
+      const pct = Math.round(fill * 100);
+      if (lastPctsRef.current[i] === pct) continue;
+      lastPctsRef.current[i] = pct;
+      const rightInset = pct >= 100 ? -5 : 100 - pct;
+      fillEl.style.clipPath = `inset(-25% ${rightInset}% -25% -5%)`;
+      wrapEl.style.transform = `translate3d(0, ${(-1.8 * fill).toFixed(2)}px, 0)`;
+    }
+    return lineProgress;
+  };
+
+  useEffect(() => {
+    lastPctsRef.current = new Array(wordTiming.length).fill(-1);
+  }, [wordTiming]);
+
+  useEffect(() => {
+    const getNowSec = () => {
+      const elapsed = clockRunning ? (performance.now() - anchorPerfRef.current) / 1000 : 0;
+      return anchorTimeRef.current + elapsed + syncOffset + 0.12;
+    };
+
+    applyProgress(getNowSec());
+    if (!clockRunning) return;
+
+    let rafId = 0;
+    const tick = () => {
+      if (!document.hidden) {
+        const p = applyProgress(getNowSec());
+        if (p >= 1) return;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [wordTiming, startTime, endTime, syncOffset, clockRunning, anchorTimeRef, anchorPerfRef]);
+
+  useEffect(() => {
+    if (!clockRunning) {
+      applyProgress(currentTime + syncOffset + 0.12);
+    }
+  }, [currentTime, syncOffset, clockRunning, startTime, endTime, wordTiming]);
 
   return (
     <span
@@ -94,34 +153,33 @@ function LiquidKineticLine({
         large ? "text-3xl sm:text-4xl" : "text-[21px]"
       }`}
     >
-      {wordTiming.map(({ word, start, end }, idx) => {
-        const span = Math.max(0.01, end - start);
-        const fill = Math.max(0, Math.min(1, (lineProgress - start) / span));
-        const pct = Math.round(fill * 100);
-        const softEdge = Math.min(100, pct + 16);
-
-        return (
+      {wordTiming.map(({ word }, idx) => (
+        <span
+          key={idx}
+          ref={(el) => {
+            wrapRefs.current[idx] = el;
+          }}
+          className="relative inline-block"
+          style={{
+            marginRight: idx < wordTiming.length - 1 ? "0.28em" : 0,
+          }}
+        >
+          <span className="text-white/35">{word}</span>
           <span
-            key={idx}
-            className="inline-block"
+            ref={(el) => {
+              fillRefs.current[idx] = el;
+            }}
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 select-none text-white"
             style={{
-              marginRight: idx < wordTiming.length - 1 ? "0.28em" : 0,
-              backgroundImage: `linear-gradient(90deg, #ffffff 0%, #ffffff ${pct}%, rgba(255,255,255,0.34) ${softEdge}%, rgba(255,255,255,0.34) 100%)`,
-              WebkitBackgroundClip: "text",
-              backgroundClip: "text",
-              color: "transparent",
-              WebkitTextFillColor: "transparent",
-              filter:
-                fill > 0.15
-                  ? `drop-shadow(0 0 ${Math.round(14 * fill)}px rgba(255,255,255,0.38))`
-                  : "none",
-              transform: `translate3d(0, ${(-1.8 * fill).toFixed(2)}px, 0)`,
+              clipPath: "inset(-25% 100% -25% -5%)",
+              textShadow: "0 0 14px rgba(255,255,255,0.28)",
             }}
           >
             {word}
           </span>
-        );
-      })}
+        </span>
+      ))}
     </span>
   );
 }
@@ -147,7 +205,7 @@ export function LyricsPanel({
 
   const anchorTimeRef = useRef<number>(currentTime);
   const anchorPerfRef = useRef<number>(performance.now());
-  const [smoothTime, setSmoothTime] = useState<number>(currentTime);
+  const [activeIdx, setActiveIdx] = useState<number>(-1);
   const [syncOffset, setSyncOffset] = useState<number>(0);
 
   const [lyricMode, setLyricMode] = useState<LyricMode>("original");
@@ -267,32 +325,30 @@ export function LyricsPanel({
       ? anchorTimeRef.current + (now - anchorPerfRef.current) / 1000
       : anchorTimeRef.current;
 
+    let refTime = predicted;
     if (!clockRunning || Math.abs(currentTime - predicted) > 0.28) {
       anchorTimeRef.current = currentTime;
       anchorPerfRef.current = now;
-      setSmoothTime(currentTime);
+      refTime = currentTime;
     }
-  }, [currentTime, clockRunning]);
+    const nextIdx = getActiveLyricIndex(lines, refTime + syncOffset, isSynced);
+    setActiveIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+  }, [currentTime, clockRunning, lines, isSynced, syncOffset]);
 
   useEffect(() => {
     if (!clockRunning || !isSynced || lines.length === 0 || fixOpen) return;
-
-    let rafId = 0;
-    let lastPush = 0;
-    const tick = (now: number) => {
-      if (!document.hidden && now - lastPush >= 55) {
-        lastPush = now;
-        const elapsed = (now - anchorPerfRef.current) / 1000;
-        setSmoothTime(anchorTimeRef.current + elapsed);
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [clockRunning, isSynced, lines.length, fixOpen]);
-
-  const effectiveTime = smoothTime + syncOffset;
-  const activeIdx = getActiveLyricIndex(lines, effectiveTime, isSynced);
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      const elapsed = (performance.now() - anchorPerfRef.current) / 1000;
+      const nextIdx = getActiveLyricIndex(
+        lines,
+        anchorTimeRef.current + elapsed + syncOffset,
+        isSynced
+      );
+      setActiveIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+    }, 90);
+    return () => window.clearInterval(id);
+  }, [clockRunning, isSynced, lines, syncOffset, fixOpen]);
 
   useEffect(() => {
     if (!isSynced || activeIdx < 0 || selectMode || fixOpen) return;
@@ -682,10 +738,6 @@ export function LyricsPanel({
                         : isSynced
                         ? Math.max(0.22, 0.56 - dist * 0.08)
                         : 0.84,
-                      filter:
-                        !isActive && isSynced && dist >= 2
-                          ? `blur(${Math.min(1.5, (dist - 1) * 0.42)}px)`
-                          : "none",
                       transform: isActive
                         ? "scale(1.02) translate3d(2px, 0, 0)"
                         : "scale(0.985) translate3d(0, 0, 0)",
@@ -711,7 +763,11 @@ export function LyricsPanel({
                     text={mainText}
                     startTime={line.time}
                     endTime={line.endTime}
-                    smoothTime={effectiveTime + 0.12}
+                    anchorTimeRef={anchorTimeRef}
+                    anchorPerfRef={anchorPerfRef}
+                    syncOffset={syncOffset}
+                    currentTime={currentTime}
+                    clockRunning={clockRunning}
                     large={large}
                   />
                 ) : (

@@ -94,12 +94,6 @@ input[type="range"].dh-slider:hover::-webkit-slider-thumb {
   transform: scale(1.2);
 }
 
-html.pill-mode,
-html.pill-mode body,
-html.pill-mode #root {
-  background: transparent !important;
-  overflow: hidden;
-}
 
 @keyframes dh-wave {
   0%, 100% {

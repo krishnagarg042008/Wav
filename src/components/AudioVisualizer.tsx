@@ -49,8 +49,15 @@ export function AudioVisualizer({
     let cachedGrad: CanvasGradient | null = null;
     let cachedCtx: CanvasRenderingContext2D | null = null;
 
-    const render = () => {
+    let lastDraw = 0;
+
+    const render = (now: number) => {
       if (!active || document.hidden) return;
+      if (lastDraw && now - lastDraw < 28) {
+        raf = requestAnimationFrame(render);
+        return;
+      }
+      lastDraw = now;
       const canvas = canvasRef.current;
       let maxDelta = 0;
 
@@ -59,7 +66,7 @@ export function AudioVisualizer({
         cachedWidth = w;
         const ctx = canvas.getContext("2d");
         if (ctx) {
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const dpr = 1;
           const h = height;
           const pw = Math.round(w * dpr);
           const ph = Math.round(h * dpr);
@@ -176,7 +183,7 @@ export function VinylDisc({
       style={{ width: size + 26, height: size }}
     >
       <div
-        className="absolute rounded-full blur-3xl transition-opacity duration-700 pointer-events-none"
+        className="absolute rounded-full transition-opacity duration-700 pointer-events-none"
         style={{
           width: size * 0.86,
           height: size * 0.86,

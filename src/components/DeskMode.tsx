@@ -98,14 +98,14 @@ export function DeskMode({
         <div className="flex items-center gap-2">
           <button
             onClick={onClose}
-            className="flex items-center gap-1.5 rounded-full border border-white/15 bg-black/25 px-3.5 py-1.5 text-xs font-medium text-white/80 backdrop-blur-xl transition hover:bg-white/20 hover:text-white"
+            className="flex items-center gap-1.5 rounded-full border border-white/15 bg-black/25 px-3.5 py-1.5 text-xs font-medium text-white/80 backdrop-blur-sm transition hover:bg-white/20 hover:text-white"
           >
             <Minimize2 className="h-3.5 w-3.5" />
             <span>Exit Desk Mode</span>
           </button>
           <button
             onClick={() => setVinylMode((v) => !v)}
-            className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium backdrop-blur-xl transition ${
+            className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium backdrop-blur-sm transition ${
               vinylMode
                 ? "border-white/40 bg-white text-black"
                 : "border-white/15 bg-black/25 text-white/80 hover:bg-white/20 hover:text-white"
@@ -129,7 +129,7 @@ export function DeskMode({
                 const sample = (lyrics?.lines || []).slice(0, 3).map((l) => l.text);
                 onOpenPoster(sample);
               }}
-              className="flex items-center gap-1.5 rounded-full border border-white/15 bg-black/25 px-3.5 py-1.5 text-xs font-medium text-white/80 backdrop-blur-xl transition hover:bg-white/20 hover:text-white"
+              className="flex items-center gap-1.5 rounded-full border border-white/15 bg-black/25 px-3.5 py-1.5 text-xs font-medium text-white/80 backdrop-blur-sm transition hover:bg-white/20 hover:text-white"
             >
               <Sparkles className="h-3.5 w-3.5" />
               <span>Poster</span>

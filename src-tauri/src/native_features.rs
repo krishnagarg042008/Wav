@@ -87,7 +87,6 @@ pub fn init_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Erro
     let next = MenuItem::with_id(app, "next", "Next Track", true, None::<&str>)?;
     let prev = MenuItem::with_id(app, "prev", "Previous Track", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let toggle_pill = MenuItem::with_id(app, "toggle_pill", "Toggle Dynamic Pill", true, None::<&str>)?;
     let show_hide = MenuItem::with_id(app, "show_hide", "Show / Hide Wav", true, None::<&str>)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Wav", true, None::<&str>)?;
@@ -101,7 +100,6 @@ pub fn init_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Erro
             &next,
             &prev,
             &sep2,
-            &toggle_pill,
             &show_hide,
             &sep3,
             &quit,
@@ -128,9 +126,6 @@ pub fn init_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Erro
             "prev" => {
                 let _ = app.emit("dhwave-control", "prev");
             }
-            "toggle_pill" => {
-                let _ = app.emit("wav-tray-action", "toggle-pill");
-            }
             "show_hide" => {
                 if let Some(win) = app.get_webview_window("main") {
                     if win.is_visible().unwrap_or(false) {
@@ -144,9 +139,6 @@ pub fn init_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Erro
             }
             "quit" => {
                 if let Some(w) = app.get_webview_window("yt-engine") {
-                    let _ = w.destroy();
-                }
-                if let Some(w) = app.get_webview_window("pill") {
                     let _ = w.destroy();
                 }
                 app.exit(0);

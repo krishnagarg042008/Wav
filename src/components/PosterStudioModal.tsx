@@ -282,7 +282,7 @@ export function PosterStudioModal({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-2xl"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm"
     >
       <div
         onClick={(e) => e.stopPropagation()}

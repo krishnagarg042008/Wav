@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
+    AppHandle, Emitter, Manager, State, WebviewUrl,
     WebviewWindowBuilder,
 };
 
@@ -45,20 +45,6 @@ pub struct ImportedPlaylist {
     pub resolved: Vec<MusicTrack>,
     pub pending: Vec<ImportedTrackSeed>,
 }
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct PillState {
-    pub title: String,
-    pub artist: String,
-    pub thumbnail: Option<String>,
-    pub lyric_line: String,
-    pub is_playing: bool,
-    pub progress: f64,
-    pub accent: [u8; 3],
-}
-
-struct SharedPillState(Mutex<Option<PillState>>);
-
 fn upscale_thumb(url: &str) -> String {
     if url.contains("googleusercontent.com") {
         if let Some(idx) = url.rfind("=w") {
@@ -2187,96 +2173,6 @@ async fn save_poster_png(filename: String, data_url: String) -> Result<String, S
 
     Ok(file_path.to_string_lossy().to_string())
 }
-
-// ---------- Floating Dynamic Pill Commands ----------
-
-fn position_pill_top_center(win: &tauri::WebviewWindow, width: f64) {
-    if let Ok(Some(monitor)) = win.primary_monitor() {
-        let scale = monitor.scale_factor();
-        let screen_w = monitor.size().width as f64 / scale;
-        let x = ((screen_w - width) / 2.0).max(16.0);
-        let _ = win.set_position(LogicalPosition::new(x, 6.0));
-    }
-}
-
-#[tauri::command]
-fn toggle_pill_window(app: AppHandle) -> Result<bool, String> {
-    if let Some(win) = app.get_webview_window("pill") {
-        let _ = win.destroy();
-        let _ = app.emit("dhwave-pill-visibility", false);
-        return Ok(false);
-    }
-
-    let win = WebviewWindowBuilder::new(
-        &app,
-        "pill",
-        WebviewUrl::App("index.html?window=pill".into()),
-    )
-    .title("Wav Pill")
-    .inner_size(268.0, 48.0)
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .resizable(false)
-    .shadow(false)
-    .skip_taskbar(true)
-    .visible(false)
-    .build()
-    .map_err(|e| format!("Failed to create pill window: {}", e))?;
-
-    position_pill_top_center(&win, 268.0);
-    let _ = win.show();
-    let _ = app.emit("dhwave-pill-visibility", true);
-    Ok(true)
-}
-
-#[tauri::command]
-fn resize_pill_window(app: AppHandle, expanded: bool) {
-    if let Some(win) = app.get_webview_window("pill") {
-        let (w, h) = if expanded {
-            (400.0, 126.0)
-        } else {
-            (268.0, 48.0)
-        };
-        let _ = win.set_size(LogicalSize::new(w, h));
-        position_pill_top_center(&win, w);
-    }
-}
-
-#[tauri::command]
-fn hide_pill_window(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("pill") {
-        let _ = win.destroy();
-    }
-    let _ = app.emit("dhwave-pill-visibility", false);
-}
-
-#[tauri::command]
-fn sync_pill_state(app: AppHandle, shared: State<SharedPillState>, state: PillState) {
-    if let Ok(mut guard) = shared.0.lock() {
-        *guard = Some(state.clone());
-    }
-    let _ = app.emit("dhwave-state", state);
-}
-
-#[tauri::command]
-fn get_pill_state(shared: State<SharedPillState>) -> Option<PillState> {
-    shared.0.lock().ok().and_then(|g| g.clone())
-}
-
-#[tauri::command]
-fn pill_control(app: AppHandle, action: String) {
-    if action == "focus" {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
-        return;
-    }
-    let _ = app.emit("dhwave-control", action);
-}
-
 struct YtEngineState(Mutex<bool>);
 struct YtEnginePort(u16);
 
@@ -2344,7 +2240,7 @@ const YT_ENGINE_HTML_TEMPLATE: &str = r##"<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <style>html,body,#player{margin:0;padding:0;width:260px;height:260px;overflow:hidden;background:#000;}</style>
+  <style>html,body,#player{margin:0;padding:0;width:200px;height:200px;overflow:hidden;background:#000;}</style>
 </head>
 <body>
   <div id="player"></div>
@@ -2382,7 +2278,7 @@ const YT_ENGINE_HTML_TEMPLATE: &str = r##"<!doctype html>
           lastSt = st;
           sendEvent({ type: "progress", currentTime: ct, duration: dur });
         } catch (e) {}
-      }, 250);
+      }, 450);
     }
 
     window.__dhwaveCmd = function (d) {
@@ -2391,7 +2287,7 @@ const YT_ENGINE_HTML_TEMPLATE: &str = r##"<!doctype html>
         lastCt = -1;
         lastSt = -1;
         if (ready && player && player.loadVideoById) {
-          player.loadVideoById(d.videoId);
+          player.loadVideoById({ videoId: d.videoId, suggestedQuality: "small" });
         } else {
           pendingId = d.videoId;
         }
@@ -2414,8 +2310,8 @@ const YT_ENGINE_HTML_TEMPLATE: &str = r##"<!doctype html>
 
     window.onYouTubeIframeAPIReady = function () {
       player = new YT.Player("player", {
-        height: "260",
-        width: "260",
+        height: "200",
+        width: "200",
         playerVars: {
           autoplay: 1,
           controls: 0,
@@ -2423,6 +2319,10 @@ const YT_ENGINE_HTML_TEMPLATE: &str = r##"<!doctype html>
           playsinline: 1,
           rel: 0,
           enablejsapi: 1,
+          iv_load_policy: 3,
+          cc_load_policy: 0,
+          fs: 0,
+          disablekb: 1,
           origin: window.location.origin
         },
         events: {
@@ -2432,11 +2332,14 @@ const YT_ENGINE_HTML_TEMPLATE: &str = r##"<!doctype html>
             startPolling();
             sendEvent({ type: "ready" });
             if (pendingId) {
-              e.target.loadVideoById(pendingId);
+              e.target.loadVideoById({ videoId: pendingId, suggestedQuality: "small" });
               pendingId = null;
             }
           },
           onStateChange: function (e) {
+            if (e.data === 1 || e.data === 3) {
+              try { e.target.setPlaybackQuality && e.target.setPlaybackQuality("small"); } catch (_) {}
+            }
             sendEvent({ type: "state", state: e.data });
           },
           onError: function (e) {
@@ -2678,7 +2581,6 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(library_offline::MediaServerPort(media_port))
-        .manage(SharedPillState(Mutex::new(None)))
         .manage(YtEngineState(Mutex::new(false)))
         .manage(native_features::create_discord_rpc_state())
         .setup(|app| {
@@ -2694,7 +2596,7 @@ pub fn run() {
                         WebviewUrl::External(url),
                     )
                     .title("Wav Audio Engine")
-                    .inner_size(260.0, 260.0)
+                    .inner_size(200.0, 200.0)
                     .visible(false)
                     .skip_taskbar(true)
                     .build();
@@ -2717,9 +2619,6 @@ pub fn run() {
                         if let Some(w) = app.get_webview_window("yt-engine") {
                             let _ = w.destroy();
                         }
-                        if let Some(w) = app.get_webview_window("pill") {
-                            let _ = w.destroy();
-                        }
                         app.exit(0);
                     }
                 }
@@ -2737,12 +2636,6 @@ pub fn run() {
             search_lyrics_candidates,
             fetch_image_data_url,
             save_poster_png,
-            toggle_pill_window,
-            resize_pill_window,
-            hide_pill_window,
-            sync_pill_state,
-            get_pill_state,
-            pill_control,
             is_yt_engine_ready,
             reload_yt_engine,
             yt_command,
@@ -2769,9 +2662,6 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
             if let Some(w) = app_handle.get_webview_window("yt-engine") {
-                let _ = w.destroy();
-            }
-            if let Some(w) = app_handle.get_webview_window("pill") {
                 let _ = w.destroy();
             }
         }

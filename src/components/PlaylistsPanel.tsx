@@ -182,7 +182,7 @@ export function PlaylistsPanel({
   if (selectedPlaylist) {
     const cover = selectedPlaylist.tracks[0]?.thumbnail;
     return (
-      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/30 p-6">
         <button
           onClick={() => setSelectedId(null)}
           className="mb-4 flex w-fit items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3 py-1 text-xs font-medium text-white/85 transition hover:bg-white/20"
@@ -316,7 +316,7 @@ export function PlaylistsPanel({
   }
 
   return (
-    <section className="dh-scroll flex-1 space-y-6 overflow-y-auto rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+    <section className="dh-scroll flex-1 space-y-6 overflow-y-auto rounded-3xl border border-white/12 bg-black/30 p-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>

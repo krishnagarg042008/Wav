@@ -7,7 +7,7 @@
 
 ---
 
-## What's New in v1.1.3
+## What's New in v1.1.4
 
 * **Last Played Song Restore** — Reopen Wav to see your last played song (YT Music, Offline Vault, or Local) right in the player bar at its saved position with artwork, ambient colors, and lyrics, ready to resume on Play.
 * **Security & Reliability Hardening** — Per-launch auth tokens and path/origin allowlists on local servers, strict CSP, atomic offline vault index, download timeouts, SHA-256 verified auto-updater with prerelease-aware semver, coalesced Discord RPC queue with strict backoff, and bounded Jam relay.
@@ -64,7 +64,7 @@ DMG_URL=$(curl -fsSL https://api.github.com/repos/krishnagarg042008/wav/releases
 </details>
 
 ### Windows (x64)
-1. Download `Wav_1.1.3_x64-setup.exe` (or `.msi`) from [**Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
+1. Download `Wav_1.1.4_x64-setup.exe` (or `.msi`) from [**Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
 2. Run the installer (if Windows SmartScreen appears, click **More info → Run anyway**).
 
 ---

@@ -24,7 +24,7 @@ export class ErrorBoundary extends Component<Props, State> {
     if (!this.state.hasError) return this.props.children;
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#090a0e] p-6 text-center text-white">
-        <div className="max-w-md space-y-3 rounded-3xl border border-white/15 bg-white/[0.05] p-8 backdrop-blur-xl">
+        <div className="max-w-md space-y-3 rounded-3xl border border-white/15 bg-white/[0.05] p-8 backdrop-blur-sm">
           <h1 className="text-xl font-bold tracking-tight">Wav hit a snag</h1>
           <p className="text-xs text-white/60">{this.state.message}</p>
           <button

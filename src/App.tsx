@@ -24,7 +24,6 @@ import {
   Mic2,
   Monitor,
   Pause,
-  PictureInPicture2,
   Play,
   Plus,
   Radio,
@@ -75,7 +74,6 @@ import {
   extractPaletteFromImage,
 } from "./utils/colorExtractor";
 import {
-  getActiveLyricIndex,
   ParsedLyrics,
   parseLyrics,
 } from "./utils/lyricsParser";
@@ -296,11 +294,8 @@ export default function App() {
   const [view, setView] = useState<
     "home" | "search" | "playlists" | "library" | "jam" | "player" | "audiolab" | "wrapped"
   >("home");
-  const [playerSideTab, setPlayerSideTab] = useState<"lyrics" | "queue">(
-    "lyrics"
-  );
+  const [playerSideTab, setPlayerSideTab] = useState<"none" | "lyrics" | "queue">("none");
   const [deskMode, setDeskMode] = useState(false);
-  const [pillOpen, setPillOpen] = useState(false);
   const [posterLines, setPosterLines] = useState<string[] | null>(null);
   const [vinylMode, setVinylMode] = useState<boolean>(() => {
     try { return localStorage.getItem("wav_vinyl_v1") === "1"; } catch { return false; }
@@ -438,7 +433,6 @@ export default function App() {
   offlineTracksRef.current = offlineTracks;
   const setPlaybackRef = useRef<(play: boolean) => void>(() => {});
   const handleSeekRef = useRef<(sec: number) => void>(() => {});
-  const handleTogglePillRef = useRef<() => void>(() => {});
   const crossfadeLockRef = useRef<string | null>(null); // WAV_APP_OPT_V1
   const lastSentFadeVolRef = useRef<number>(-1);
   const lastAdvanceAtRef = useRef<number>(0);
@@ -1119,7 +1113,6 @@ export default function App() {
     togglePlayRef.current = togglePlay;
     setPlaybackRef.current = setPlaybackExplicit;
     handleSeekRef.current = handleSeek;
-    handleTogglePillRef.current = handleTogglePill;
     toggleShuffleRef.current = toggleShuffle;
     cycleRepeatModeRef.current = cycleRepeatMode;
   });
@@ -1200,22 +1193,14 @@ export default function App() {
       else if (e.payload === "next") playNextRef.current();
       else if (e.payload === "prev") playPrevRef.current();
     });
-    const unlistenVis = listen<boolean>("dhwave-pill-visibility", (e) => {
-      setPillOpen(Boolean(e.payload));
-    });
     const unlistenSeek = listen<number>("wav-media-seek", (e) => {
       if (typeof e.payload === "number" && isFinite(e.payload)) {
         handleSeekRef.current(e.payload);
       }
     });
-    const unlistenTray = listen<string>("wav-tray-action", (e) => {
-      if (e.payload === "toggle-pill") handleTogglePillRef.current();
-    });
     return () => {
       unlistenCtrl.then((fn) => fn()).catch(() => {});
-      unlistenVis.then((fn) => fn()).catch(() => {});
       unlistenSeek.then((fn) => fn()).catch(() => {});
-      unlistenTray.then((fn) => fn()).catch(() => {});
     };
   }, []);
 
@@ -1283,8 +1268,20 @@ export default function App() {
         cycleRepeatModeRef.current();
       } else if (lower === "d" && !e.repeat) {
         setDeskMode((prev) => !prev);
-      } else if (lower === "p" && !e.repeat) {
-        handleTogglePillRef.current();
+      } else if (lower === "l" && !e.repeat) {
+        if (viewRef.current !== "player") {
+          setView("player");
+          setPlayerSideTab("lyrics");
+        } else {
+          setPlayerSideTab((prev) => (prev === "lyrics" ? "none" : "lyrics"));
+        }
+      } else if (lower === "q" && !e.repeat) {
+        if (viewRef.current !== "player") {
+          setView("player");
+          setPlayerSideTab("queue");
+        } else {
+          setPlayerSideTab((prev) => (prev === "queue" ? "none" : "queue"));
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -2048,43 +2045,7 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!pillOpen) return;
-    const activeLyricIdx = lyrics
-      ? getActiveLyricIndex(lyrics.lines, currentTime, lyrics.isSynced)
-      : -1;
-    const lyricLine =
-      activeLyricIdx >= 0 ? lyrics?.lines[activeLyricIdx]?.text || "" : "";
 
-    invoke("sync_pill_state", {
-      state: {
-        title: currentTrack?.title || "Wav Ready",
-        artist: currentTrack?.artist || "Play any track",
-        thumbnail: currentTrack?.thumbnail || null,
-        lyric_line: lyricLine,
-        is_playing: isPlaying,
-        progress: duration > 0 ? Math.min(1, currentTime / duration) : 0,
-        accent: palette.colors[0] || [56, 130, 210],
-      },
-    }).catch(() => {});
-  }, [
-    pillOpen,
-    currentTrack?.uid,
-    isPlaying,
-    Math.floor(currentTime * 2),
-    duration,
-    lyrics,
-    palette,
-  ]);
-
-  const handleTogglePill = async () => {
-    try {
-      const open = await invoke<boolean>("toggle_pill_window");
-      setPillOpen(open);
-    } catch (err) {
-      showToast("Dynamic Pill error: " + String(err));
-    }
-  };
 
   const handleSeek = (sec: number) => {
     setCurrentTime(sec);
@@ -2572,7 +2533,7 @@ export default function App() {
       />
 
       {dragFileHover && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xl">
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm">
           <div className="rounded-3xl border-2 border-dashed border-white/45 bg-white/10 px-12 py-10 text-center shadow-2xl">
             <FolderPlus className="mx-auto mb-3 h-10 w-10 text-white" />
             <p className="text-lg font-bold text-white">Drop Audio Files or Folder</p>
@@ -2598,7 +2559,7 @@ export default function App() {
       />
 
       {ytApiFailed && (
-        <div className="fixed bottom-20 right-5 z-40 flex items-center gap-2.5 rounded-full border border-amber-400/35 bg-[#1b160c]/95 px-4 py-1.5 text-xs text-amber-200 shadow-xl backdrop-blur-xl">
+        <div className="fixed bottom-20 right-5 z-40 flex items-center gap-2.5 rounded-full border border-amber-400/35 bg-[#1b160c]/95 px-4 py-1.5 text-xs text-amber-200 shadow-xl backdrop-blur-sm">
           <span>YouTube engine offline</span>
           <button
             onClick={() => {
@@ -2654,7 +2615,7 @@ export default function App() {
 
       {/* Add to Playlist Quick Modal */}
       {addModalTrack && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-3xl border border-white/15 bg-[#10121b]/95 p-5 shadow-2xl">
             <div className="mb-3 flex items-center justify-between">
               <div className="min-w-0">
@@ -2742,7 +2703,7 @@ export default function App() {
           className="relative z-30 flex items-center justify-between gap-4 px-5 pb-3 pt-9"
         >
           <div className="flex items-center gap-2.5 pl-14">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/15 backdrop-blur-xl ring-1 ring-white/20">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/15 backdrop-blur-sm ring-1 ring-white/20">
               <Waves className="h-4 w-4 text-white" />
             </div>
             <span className="text-lg font-semibold tracking-tight">Wav</span>
@@ -2777,7 +2738,7 @@ export default function App() {
                 }
               }}
               placeholder="Search songs, albums, artists on YT Music..."
-              className="w-full rounded-full border border-white/15 bg-black/25 py-2 pl-10 pr-9 text-sm text-white placeholder-white/45 backdrop-blur-2xl outline-none transition focus:border-white/35 focus:bg-black/45"
+              className="w-full rounded-full border border-white/15 bg-black/25 py-2 pl-10 pr-9 text-sm text-white placeholder-white/45 backdrop-blur-sm outline-none transition focus:border-white/35 focus:bg-black/45"
             />
             {searching || sugLoading ? (
               <Loader2 className="absolute right-3.5 h-4 w-4 animate-spin text-white/75" />
@@ -2800,7 +2761,7 @@ export default function App() {
               ((query.trim().length < 2 && recentSearches.length > 0) ||
                 sugQueries.length > 0 ||
                 sugTracks.length > 0) && (
-                <div className="absolute left-0 right-0 top-[calc(100%+8px)] z-50 overflow-hidden rounded-3xl border border-white/18 bg-[#0e1018]/92 p-2 shadow-[0_24px_60px_rgba(0,0,0,0.65)] backdrop-blur-3xl">
+                <div className="absolute left-0 right-0 top-[calc(100%+8px)] z-50 overflow-hidden rounded-3xl border border-white/18 bg-[#0e1018]/92 p-2 shadow-[0_24px_60px_rgba(0,0,0,0.65)] backdrop-blur-md">
                   {/* Recent searches when input is empty */}
                   {query.trim().length < 2 && recentSearches.length > 0 && (
                     <div className="space-y-0.5">
@@ -2923,26 +2884,15 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             <button
-              onClick={handleTogglePill}
-              className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium backdrop-blur-xl transition ${
-                pillOpen
-                  ? "border-white/40 bg-white text-black"
-                  : "border-white/15 bg-white/[0.08] text-white/90 hover:bg-white/20"
-              }`}
-            >
-              <PictureInPicture2 className="h-3.5 w-3.5" />
-              <span>Dynamic Pill</span>
-            </button>
-            <button
               onClick={() => setDeskMode(true)}
-              className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/90 backdrop-blur-xl transition hover:bg-white/20"
+              className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/90 backdrop-blur-sm transition hover:bg-white/20"
             >
               <Monitor className="h-3.5 w-3.5" />
               <span>Desk Mode</span>
             </button>
             <button
               onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-1.5 rounded-full border border-white/20 bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-xl transition hover:bg-white/25"
+              className="flex items-center gap-1.5 rounded-full border border-white/20 bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-sm transition hover:bg-white/25"
             >
               <FolderPlus className="h-3.5 w-3.5" />
               <span>Local FLAC</span>
@@ -2950,7 +2900,7 @@ export default function App() {
             {updateInfo?.has_update && (
               <button
                 onClick={() => setSettingsOpen(true)}
-                className="flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-200 backdrop-blur-xl transition hover:bg-emerald-500/30"
+                className="flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-200 backdrop-blur-sm transition hover:bg-emerald-500/30"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 <span>v{updateInfo.latest_version}</span>
@@ -2959,7 +2909,7 @@ export default function App() {
             <button
               onClick={() => setSettingsOpen(true)}
               title="Settings, Discord RPC, Crossfade & Updates"
-              className="relative flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/[0.08] text-white/85 backdrop-blur-xl transition hover:bg-white/20"
+              className="relative flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/[0.08] text-white/85 backdrop-blur-sm transition hover:bg-white/20"
             >
               <Settings className="h-3.5 w-3.5" />
               {updateInfo?.has_update && (
@@ -2970,13 +2920,13 @@ export default function App() {
         </header>
 
         {statusMsg && (
-          <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-4 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-2xl">
+          <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-4 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-sm">
             {statusMsg}
           </div>
         )}
 
         <div className="flex min-h-0 flex-1 gap-4 px-5 pb-4">
-          <nav className="flex w-44 shrink-0 flex-col gap-1.5 rounded-3xl border border-white/12 bg-black/20 p-3 backdrop-blur-2xl">
+          <nav className="flex w-44 shrink-0 flex-col gap-1.5 rounded-3xl border border-white/12 bg-black/30 p-3">
             <button
               onClick={() => setView("home")}
               className={`flex items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
@@ -3029,7 +2979,7 @@ export default function App() {
               }`}
             >
               <Disc3
-                className={`h-4 w-4 ${isPlaying ? "animate-spin" : ""}`}
+                className="h-4 w-4"
                 style={{ animationDuration: "6s" }}
               />
               <span>Now Playing</span>
@@ -3108,13 +3058,13 @@ export default function App() {
               <p className="mt-0.5">⌘K / / · Search</p>
               <p className="mt-0.5">← → · Seek · ↑ ↓ · Vol</p>
               <p className="mt-0.5">S · Shuffle · R · Repeat</p>
-              <p className="mt-0.5">D · Desk · P · Pill</p>
+              <p className="mt-0.5">L · Lyrics · Q · Queue · D · Desk</p>
             </div>
           </nav>
 
           <main className="flex min-h-0 flex-1 overflow-hidden">
             {view === "home" && (
-              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/30 p-6">
                 <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap gap-2">
                     {MOOD_CHIPS.map((m) => (
@@ -3228,7 +3178,7 @@ export default function App() {
             )}
 
             {view === "search" && (
-              <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+              <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/30 p-6">
                 <div className="mb-4 flex items-center justify-between">
                   <h2 className="text-lg font-bold tracking-tight">
                     Songs on YouTube Music
@@ -3345,7 +3295,7 @@ export default function App() {
             )}
 
             {view === "library" && (
-              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/30 p-6">
                 <LocalLibraryPanel
                   offlineTracks={offlineTracks}
                   onRefreshOffline={refreshOfflineTracks}
@@ -3359,7 +3309,7 @@ export default function App() {
             )}
 
             {view === "jam" && (
-              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/20 p-6 backdrop-blur-2xl">
+              <section className="dh-scroll flex-1 overflow-y-auto rounded-3xl border border-white/12 bg-black/30 p-6">
                 <JamRoomPanel
                   roomCode={jamRoomCode}
                   role={jamRole}
@@ -3395,10 +3345,51 @@ export default function App() {
             )}
 
             {view === "player" && (
-              <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[1fr_390px]">
-                <section className="flex min-h-0 flex-col items-center justify-center rounded-3xl border border-white/12 bg-black/20 p-6 text-center backdrop-blur-2xl">
+              <div
+                className={`grid min-h-0 flex-1 grid-cols-1 gap-4 ${
+                  playerSideTab !== "none"
+                    ? "md:grid-cols-[1fr_360px] xl:grid-cols-[1fr_400px]"
+                    : ""
+                }`}
+              >
+                <section className="dh-no-scroll relative flex min-h-0 flex-col items-center justify-center overflow-y-auto rounded-3xl border border-white/12 bg-black/30 p-6 pt-14 text-center">
+                  <div className="absolute right-4 top-4 flex items-center gap-1.5">
+                    <button
+                      onClick={() =>
+                        setPlayerSideTab((prev) =>
+                          prev === "lyrics" ? "none" : "lyrics"
+                        )
+                      }
+                      title="Toggle Lyrics (L)"
+                      className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                        playerSideTab === "lyrics"
+                          ? "border-white bg-white text-black shadow-md"
+                          : "border-white/15 bg-white/[0.08] text-white/85 hover:bg-white/18"
+                      }`}
+                    >
+                      <Mic2 className="h-3.5 w-3.5" />
+                      <span>Lyrics</span>
+                    </button>
+                    <button
+                      onClick={() =>
+                        setPlayerSideTab((prev) =>
+                          prev === "queue" ? "none" : "queue"
+                        )
+                      }
+                      title="Toggle Up Next Queue (Q)"
+                      className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                        playerSideTab === "queue"
+                          ? "border-white bg-white text-black shadow-md"
+                          : "border-white/15 bg-white/[0.08] text-white/85 hover:bg-white/18"
+                      }`}
+                    >
+                      <Radio className="h-3.5 w-3.5" />
+                      <span>Queue ({queue.length})</span>
+                    </button>
+                  </div>
+
                   {vinylMode ? (
-                    <div className="mb-3">
+                    <div className="mb-3 shrink-0">
                       <VinylDisc
                         coverUrl={activeArt}
                         ytId={currentTrack?.ytId}
@@ -3409,7 +3400,7 @@ export default function App() {
                     </div>
                   ) : (
                     <div
-                      className={`relative mb-3 aspect-square w-52 max-w-[245px] overflow-hidden rounded-3xl border border-white/20 bg-white/10 shadow-[0_30px_80px_rgba(0,0,0,0.55)] transition-transform duration-500 sm:w-56 ${
+                      className={`relative mb-3 aspect-square w-48 max-w-[245px] shrink-0 overflow-hidden rounded-3xl border border-white/20 bg-white/10 shadow-[0_30px_80px_rgba(0,0,0,0.55)] transition-transform duration-500 sm:w-56 ${
                         isPlaying ? "scale-100" : "scale-[0.94]"
                       }`}
                     >
@@ -3422,7 +3413,7 @@ export default function App() {
                     </div>
                   )}
 
-                  <div className="mb-3 w-full max-w-[260px] opacity-90">
+                  <div className="mb-3 w-full max-w-[260px] shrink-0 opacity-90">
                     <AudioVisualizer
                       isPlaying={isPlaying && !deskMode}
                       accent={palette.colors[0] || [120, 185, 255]}
@@ -3662,8 +3653,10 @@ export default function App() {
                   )}
                 </section>
 
-                <aside className="flex min-h-0 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/20 p-5 backdrop-blur-2xl">
-                  <div className="mb-3.5 grid grid-cols-2 gap-1 rounded-2xl bg-white/[0.06] p-1">
+                {playerSideTab !== "none" && (
+                <aside className="flex min-h-0 flex-col overflow-hidden rounded-3xl border border-white/12 bg-black/32 p-5">
+                  <div className="mb-3.5 flex items-center gap-1.5">
+                  <div className="grid flex-1 grid-cols-2 gap-1 rounded-2xl bg-white/[0.06] p-1">
                     <button
                       onClick={() => setPlayerSideTab("lyrics")}
                       className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition ${
@@ -3689,6 +3682,14 @@ export default function App() {
                         <Loader2 className="h-3 w-3 animate-spin" />
                       )}
                     </button>
+                  </div>
+                  <button
+                    onClick={() => setPlayerSideTab("none")}
+                    title="Close panel"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] text-white/60 transition hover:bg-white/15 hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
                   </div>
 
                   {playerSideTab === "lyrics" ? (
@@ -3816,13 +3817,14 @@ export default function App() {
                     </div>
                   )}
                 </aside>
+                )}
               </div>
             )}
           </main>
         </div>
 
         {currentTrack && view !== "player" && (
-          <footer className="mx-5 mb-4 flex items-center justify-between gap-4 rounded-2xl border border-white/15 bg-black/35 px-4 py-2.5 backdrop-blur-2xl">
+          <footer className="mx-5 mb-4 flex items-center justify-between gap-4 rounded-2xl border border-white/15 bg-black/45 px-4 py-2.5">
             <div
               onClick={() => setView("player")}
               className="flex min-w-0 flex-1 cursor-pointer items-center gap-3"
