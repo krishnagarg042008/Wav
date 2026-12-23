@@ -242,6 +242,56 @@ function fromPlaylistTrack(t: PlaylistTrack): Track {
   };
 }
 
+const LAST_PLAYED_KEY = "wav_last_played_v1";
+
+function saveLastPlayed(track: Track | null, position: number) {
+  if (!track) return;
+  if (track.source === "ytmusic" && !track.ytId) return;
+  if (track.source === "local" && !track.localPath) return;
+  try {
+    const safePos = isFinite(position) && position > 0 ? Math.floor(position) : 0;
+    localStorage.setItem(
+      LAST_PLAYED_KEY,
+      JSON.stringify({
+        track: toPlaylistTrack(track),
+        position: safePos,
+        savedAt: Date.now(),
+      })
+    );
+  } catch {}
+}
+
+function loadLastPlayed(): { track: Track; position: number } | null {
+  try {
+    const raw = localStorage.getItem(LAST_PLAYED_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { track?: Partial<PlaylistTrack>; position?: unknown };
+    const pt = parsed?.track;
+    if (
+      !pt ||
+      typeof pt !== "object" ||
+      typeof pt.id !== "string" ||
+      (pt.source !== "ytmusic" && pt.source !== "local") ||
+      typeof pt.title !== "string" ||
+      typeof pt.artist !== "string"
+    ) {
+      return null;
+    }
+    if (pt.source === "ytmusic" && !pt.ytId) return null;
+    if (pt.source === "local" && !pt.localPath) return null;
+    const pos =
+      typeof parsed.position === "number" && isFinite(parsed.position) && parsed.position > 0
+        ? parsed.position
+        : 0;
+    return {
+      track: fromPlaylistTrack(pt as PlaylistTrack),
+      position: pos,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [view, setView] = useState<
     "home" | "search" | "playlists" | "library" | "jam" | "player" | "audiolab" | "wrapped"
@@ -406,6 +456,13 @@ export default function App() {
   modalsOpenRef.current = Boolean(posterLines || addModalTrack || settingsOpen);
   const isBufferingRef = useRef(isBuffering);
   isBufferingRef.current = isBuffering;
+  const restoredUidRef = useRef<string | null>(null);
+  const pendingRestoreSeekRef = useRef<number>(0);
+  const pendingYtSeekRef = useRef<number>(0);
+  const [restorePlayNonce, setRestorePlayNonce] = useState(0);
+  const currentTimeRef = useRef(0);
+  currentTimeRef.current = currentTime;
+  const currentTrackRef = useRef<Track | null>(null);
   const viewRef = useRef(view);
   viewRef.current = view;
   const shuffleRef = useRef(shuffle);
@@ -439,6 +496,7 @@ export default function App() {
   }>({ code: null, role: null, userName: "Listener", track: null, time: 0, playing: false });
 
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] ?? null : null;
+  currentTrackRef.current = currentTrack;
   const activeOffline = currentTrack?.ytId
     ? offlineTracks.find((o) => o.yt_id === currentTrack.ytId) ?? null
     : null;
@@ -514,6 +572,59 @@ export default function App() {
     loadDynamicHome();
   }, []);
 
+  // Restore last played song (paused) on app reopen
+  useEffect(() => {
+    let cancelled = false;
+    const saved = loadLastPlayed();
+    if (!saved) return;
+
+    const applyRestored = (track: Track) => {
+      if (cancelled || queueRef.current.length > 0) return;
+      restoredUidRef.current = track.uid;
+      pendingRestoreSeekRef.current = saved.position;
+      setQueue([track]);
+      setCurrentIndex(0);
+      setIsPlaying(false);
+      setCurrentTime(saved.position);
+      setDuration(durationTextToSec(track.durationText));
+      setBookmarks(loadBookmarks(getTrackKey(track)));
+    };
+
+    if (saved.track.source === "local" && saved.track.localPath) {
+      invoke<ResolvedLocalUrls[]>("resolve_local_paths", { paths: [saved.track.localPath] })
+        .then((res) => {
+          const hit = res[0];
+          if (!hit || cancelled || queueRef.current.length > 0) return;
+          applyRestored({
+            ...saved.track,
+            localUrl: hit.stream_url,
+            thumbnail: hit.cover_url || saved.track.thumbnail,
+          });
+        })
+        .catch(() => {});
+    } else {
+      applyRestored(saved.track);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist last played position before app closes/reloads
+  useEffect(() => {
+    const flushLastPlayed = () => {
+      const tr = currentTrackRef.current;
+      if (tr) saveLastPlayed(tr, currentTimeRef.current);
+    };
+    window.addEventListener("pagehide", flushLastPlayed);
+    window.addEventListener("beforeunload", flushLastPlayed);
+    return () => {
+      window.removeEventListener("pagehide", flushLastPlayed);
+      window.removeEventListener("beforeunload", flushLastPlayed);
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -576,11 +687,20 @@ export default function App() {
           consecutiveErrRef.current = 0;
           setIsBuffering(false);
           setIsPlaying(true);
+          if (pendingYtSeekRef.current > 2) {
+            const seekTo = pendingYtSeekRef.current;
+            pendingYtSeekRef.current = 0;
+            sendToYtBridge({ cmd: "seek", time: seekTo });
+            setCurrentTime(seekTo);
+          }
         } else if (d.state === 3) {
           setIsBuffering(true);
         } else if (d.state === 2) {
           setIsBuffering(false);
           setIsPlaying(false);
+          if (currentTrackRef.current && restoredUidRef.current !== currentTrackRef.current.uid) {
+            saveLastPlayed(currentTrackRef.current, currentTimeRef.current);
+          }
         } else if (d.state === 0) {
           setIsBuffering(false);
           if (Date.now() - lastAdvanceAtRef.current < 1800) return;
@@ -625,18 +745,28 @@ export default function App() {
 
   useEffect(() => {
     if (!currentTrack) return;
+    if (restoredUidRef.current === currentTrack.uid) {
+      return;
+    }
+    const isResumingRestored = restoredUidRef.current === "__resuming__";
+    const resumeAt = isResumingRestored ? pendingRestoreSeekRef.current : 0;
+    restoredUidRef.current = null;
+    pendingRestoreSeekRef.current = 0;
+    pendingYtSeekRef.current = 0;
+
     let cancelled = false;
     if (ytErrTimerRef.current) {
       window.clearTimeout(ytErrTimerRef.current);
       ytErrTimerRef.current = null;
     }
     trackLoadedAtRef.current = Date.now();
-    setCurrentTime(0);
+    setCurrentTime(resumeAt > 0 ? resumeAt : 0);
     setDuration(0);
     setIsBuffering(false);
     setLoopA(null);
     setLoopB(null);
     setBookmarks(loadBookmarks(getTrackKey(currentTrack)));
+    saveLastPlayed(currentTrack, resumeAt);
 
     recordListeningTick(
       {
@@ -659,6 +789,17 @@ export default function App() {
         audioEngine.attachLocalAudio(audio);
         audioEngine.resume();
         audio.src = streamUrl;
+        if (resumeAt > 2) {
+          audio.addEventListener(
+            "loadedmetadata",
+            () => {
+              if (!cancelled && audio.duration > resumeAt) {
+                audio.currentTime = resumeAt;
+              }
+            },
+            { once: true }
+          );
+        }
         audio.volume = muted ? 0 : (crossfadeEnabled ? Math.min(0.25, volume / 100) : volume / 100);
         audio
           .play()
@@ -719,6 +860,7 @@ export default function App() {
         });
     } else if (currentTrack.source === "ytmusic" && currentTrack.ytId) {
       audioRef.current?.pause();
+      pendingYtSeekRef.current = resumeAt > 2 ? resumeAt : 0;
       if (ytReadyRef.current) {
         sendToYtBridge({ cmd: "load", videoId: currentTrack.ytId });
       } else {
@@ -732,12 +874,13 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentTrack?.uid]);
+  }, [currentTrack?.uid, restorePlayNonce]);
 
   useEffect(() => {
     if (!isPlaying || !currentTrack) return;
     const id = setInterval(() => {
       if (isBufferingRef.current) return;
+      saveLastPlayed(currentTrack, currentTimeRef.current);
       recordListeningTick(
         {
           key: getTrackKey(currentTrack),
@@ -852,6 +995,12 @@ export default function App() {
   const setPlaybackExplicit = (shouldPlay: boolean) => {
     if (!currentTrack) return;
     audioEngine.resume();
+    if (restoredUidRef.current === currentTrack.uid) {
+      if (!shouldPlay) return;
+      restoredUidRef.current = "__resuming__";
+      setRestorePlayNonce((n) => n + 1);
+      return;
+    }
     if (usesLocalAudio && audioRef.current) {
       if (shouldPlay) {
         audioRef.current.play().catch(() => {});
@@ -869,6 +1018,11 @@ export default function App() {
   const togglePlay = () => {
     if (!currentTrack) return;
     audioEngine.resume();
+    if (restoredUidRef.current === currentTrack.uid) {
+      restoredUidRef.current = "__resuming__";
+      setRestorePlayNonce((n) => n + 1);
+      return;
+    }
     if (usesLocalAudio && audioRef.current) {
       if (audioRef.current.paused) {
         audioRef.current.play().catch(() => {});
@@ -1939,6 +2093,11 @@ export default function App() {
       jamSeekTimerRef.current = window.setTimeout(() => broadcastHostSync(), 250);
     }
     if (!currentTrack) return;
+    if (restoredUidRef.current === currentTrack.uid) {
+      pendingRestoreSeekRef.current = sec;
+      saveLastPlayed(currentTrack, sec);
+      return;
+    }
     if (usesLocalAudio && audioRef.current) {
       audioRef.current.currentTime = sec;
     } else if (ytReadyRef.current) {
@@ -2378,7 +2537,12 @@ export default function App() {
           setIsBuffering(false);
           setIsPlaying(true);
         }}
-        onPause={() => setIsPlaying(false)}
+        onPause={() => {
+          setIsPlaying(false);
+          if (currentTrackRef.current && restoredUidRef.current !== currentTrackRef.current.uid) {
+            saveLastPlayed(currentTrackRef.current, currentTimeRef.current);
+          }
+        }}
         onWaiting={() => setIsBuffering(true)}
         onCanPlay={() => setIsBuffering(false)}
         onError={() => {

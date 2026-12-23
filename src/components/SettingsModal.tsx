@@ -143,7 +143,7 @@ export function SettingsModal({
                 </span>
               </div>
               <span className="text-[11px] text-white/45">
-                v{updateInfo?.current_version || "1.1.2"}
+                v{updateInfo?.current_version || "1.1.3"}
               </span>
             </div>
 

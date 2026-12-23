@@ -21,7 +21,7 @@ fn jam_client() -> Result<&'static reqwest::Client, String> {
         .timeout(Duration::from_secs(6))
         .pool_max_idle_per_host(2)
         .http1_only()
-        .user_agent("Wav-Jam/1.1.2")
+        .user_agent("Wav-Jam/1.1.3")
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
     let _ = JAM_CLIENT.set(built);

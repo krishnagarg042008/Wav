@@ -1612,7 +1612,7 @@ async fn fetch_lyrics(
             }
             let res = client
                 .get("https://lrclib.net/api/get")
-                .header("User-Agent", "Wav/1.1.2 (Desktop Music Player)")
+                .header("User-Agent", "Wav/1.1.3 (Desktop Music Player)")
                 .query(&params)
                 .send()
                 .await
@@ -1687,7 +1687,7 @@ async fn fetch_lyrics(
             for q in queries {
                 if let Ok(res) = client
                     .get("https://lrclib.net/api/search")
-                    .header("User-Agent", "Wav/1.1.2 (Desktop Music Player)")
+                    .header("User-Agent", "Wav/1.1.3 (Desktop Music Player)")
                     .query(&[("q", q)])
                     .send()
                     .await

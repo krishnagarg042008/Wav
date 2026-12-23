@@ -7,7 +7,16 @@
 
 ---
 
-## What's New in v1.1.2
+## What's New in v1.1.3
+
+* **Last Played Song Restore** — Reopen Wav to see your last played song (YT Music, Offline Vault, or Local) right in the player bar at its saved position with artwork, ambient colors, and lyrics, ready to resume on Play.
+* **Security & Reliability Hardening** — Per-launch auth tokens and path/origin allowlists on local servers, strict CSP, atomic offline vault index, download timeouts, SHA-256 verified auto-updater with prerelease-aware semver, coalesced Discord RPC queue with strict backoff, and bounded Jam relay.
+* **Faster Lyrics & Smoother Playback** — Parallelized 5-source lyrics fetching, binary-search lyric sync, buffering-aware lyrics clock and stats, fixed search spinner & playlist import cancellation races, `ResizeObserver` + cached-gradient visualizer, and persistent `localPath` playlists.
+* **CI Quality Gate** — Automated TypeScript typechecking and Rust unit tests (`cargo test`) on every release build.
+
+---
+
+## Previously in v1.1.2
 
 * **Native Media Keys & AirPods Controls** — Control playback from your keyboard, AirPods, macOS Control Center / Lock Screen, and Windows Media Overlay.
 * **Menu Bar / System Tray** — Live track status with Play/Pause, Next, Previous, and Dynamic Pill controls right from your top bar.
@@ -55,7 +64,7 @@ DMG_URL=$(curl -fsSL https://api.github.com/repos/krishnagarg042008/wav/releases
 </details>
 
 ### Windows (x64)
-1. Download `Wav_1.1.2_x64-setup.exe` (or `.msi`) from [**Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
+1. Download `Wav_1.1.3_x64-setup.exe` (or `.msi`) from [**Releases**](https://github.com/krishnagarg042008/wav/releases/latest).
 2. Run the installer (if Windows SmartScreen appears, click **More info → Run anyway**).
 
 ---

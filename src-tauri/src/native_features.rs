@@ -843,7 +843,7 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         let url = format!("https://api.github.com/repos/{}/releases/latest", repo);
         if let Ok(res) = client
             .get(&url)
-            .header("User-Agent", "Wav-Updater/1.1.2")
+            .header("User-Agent", "Wav-Updater/1.1.3")
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
@@ -947,7 +947,7 @@ pub async fn install_app_update(
 
     let mut res = client
         .get(&download_url)
-        .header("User-Agent", "Wav-Updater/1.1.2")
+        .header("User-Agent", "Wav-Updater/1.1.3")
         .send()
         .await
         .map_err(|e| format!("Download failed: {}", e))?;
