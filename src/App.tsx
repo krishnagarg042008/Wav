@@ -119,6 +119,7 @@ interface Track {
   source: "ytmusic" | "local";
   ytId?: string;
   localUrl?: string;
+  localPath?: string;
   format?: string;
   title: string;
   artist: string;
@@ -126,6 +127,12 @@ interface Track {
   durationText: string;
   thumbnail?: string;
   dataThumbnail?: string;
+}
+
+interface ResolvedLocalUrls {
+  path: string;
+  stream_url: string;
+  cover_url?: string | null;
 }
 
 interface HomeShelf {
@@ -177,7 +184,9 @@ function extractYouTubeId(input: string): string | null {
 }
 
 function getTrackKey(track: Track): string {
-  return track.ytId ? `yt:${track.ytId}` : `local:${track.title}`;
+  if (track.ytId) return `yt:${track.ytId}`;
+  if (track.localPath) return `path:${track.localPath}`;
+  return `local:${track.title.toLowerCase()}::${track.artist.toLowerCase()}`;
 }
 
 function toTrack(r: RawMusicTrack): Track {
@@ -194,32 +203,42 @@ function toTrack(r: RawMusicTrack): Track {
 }
 
 function toPlaylistTrack(t: Track): PlaylistTrack {
+  const isEphemeral =
+    !t.localUrl ||
+    t.localUrl.startsWith("blob:") ||
+    t.localUrl.startsWith("http://127.0.0.1:");
   return {
     id: t.uid,
     source: t.source,
     ytId: t.ytId,
-    localUrl: t.localUrl,
+    localPath: t.localPath,
+    localUrl: isEphemeral ? undefined : t.localUrl,
     format: t.format,
     title: t.title,
     artist: t.artist,
     album: t.album,
     durationText: t.durationText,
-    thumbnail: t.thumbnail,
+    thumbnail: t.thumbnail?.startsWith("http://127.0.0.1:") ? undefined : t.thumbnail,
   };
 }
 
 function fromPlaylistTrack(t: PlaylistTrack): Track {
+  const isEphemeral =
+    !t.localUrl ||
+    t.localUrl.startsWith("blob:") ||
+    t.localUrl.startsWith("http://127.0.0.1:");
   return {
     uid: `${t.id}-${Math.random().toString(36).slice(2, 6)}`,
     source: t.source,
     ytId: t.ytId,
-    localUrl: t.localUrl,
+    localPath: t.localPath,
+    localUrl: isEphemeral ? undefined : t.localUrl,
     format: t.format,
     title: t.title,
     artist: t.artist,
     album: t.album,
     durationText: t.durationText,
-    thumbnail: t.thumbnail,
+    thumbnail: t.thumbnail?.startsWith("http://127.0.0.1:") ? undefined : t.thumbnail,
   };
 }
 
@@ -261,7 +280,12 @@ export default function App() {
     try { const v = localStorage.getItem("wav_crossfade_enabled_v1"); return v === null ? true : v === "1"; } catch { return true; }
   });
   const [crossfadeSec, setCrossfadeSec] = useState<number>(() => {
-    try { return Number(localStorage.getItem("wav_crossfade_sec_v1")) || 4; } catch { return 4; }
+    try {
+      const n = Number(localStorage.getItem("wav_crossfade_sec_v1"));
+      return isFinite(n) && n >= 2 && n <= 8 ? n : 4;
+    } catch {
+      return 4;
+    }
   });
 
   const [offlineTracks, setOfflineTracks] = useState<OfflineTrackEntry[]>([]);
@@ -290,7 +314,11 @@ export default function App() {
   const [recentSearches, setRecentSearches] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem("dhwave_recent_searches_v1");
-      return raw ? JSON.parse(raw) : [];
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 6)
+        : [];
     } catch {
       return [];
     }
@@ -308,6 +336,8 @@ export default function App() {
   const [queue, setQueue] = useState<Track[]>([]);
   const [currentIndex, setCurrentIndex] = useState<number>(-1);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [ytApiFailed, setYtApiFailed] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(85);
@@ -362,6 +392,20 @@ export default function App() {
   const crossfadeLockRef = useRef<string | null>(null); // WAV_APP_OPT_V1
   const lastSentFadeVolRef = useRef<number>(-1);
   const lastAdvanceAtRef = useRef<number>(0);
+  const trackLoadedAtRef = useRef<number>(0);
+  const ytErrTimerRef = useRef<number | null>(null);
+  const suppressClickTimerRef = useRef<number | null>(null);
+  const blobUrlsRef = useRef<Set<string>>(new Set());
+  const homeReqIdRef = useRef<number>(0);
+  const searchReqIdRef = useRef<number>(0);
+  const queueRef = useRef<Track[]>(queue);
+  queueRef.current = queue;
+  const currentIndexRef = useRef<number>(currentIndex);
+  currentIndexRef.current = currentIndex;
+  const modalsOpenRef = useRef(false);
+  modalsOpenRef.current = Boolean(posterLines || addModalTrack || settingsOpen);
+  const isBufferingRef = useRef(isBuffering);
+  isBufferingRef.current = isBuffering;
   const viewRef = useRef(view);
   viewRef.current = view;
   const shuffleRef = useRef(shuffle);
@@ -369,13 +413,17 @@ export default function App() {
   const repeatModeRef = useRef(repeatMode);
   repeatModeRef.current = repeatMode;
   const handleTrackEndedRef = useRef<() => void>(() => {});
+  const toggleShuffleRef = useRef<() => void>(() => {});
+  const cycleRepeatModeRef = useRef<() => void>(() => {});
   const playbackMetaRef = useRef({ currentTime: 0, duration: 0 });
   playbackMetaRef.current = { currentTime, duration };
   const jamSessionRef = useRef(0);
+  const jamPollInFlightSidRef = useRef<number | null>(null);
+  const jamBackoffMsRef = useRef(2500);
+  const jamLocalServerOffsetRef = useRef<number | null>(null);
   const jamSeekTimerRef = useRef<number | null>(null);
   const prefsHydratedRef = useRef(false);
   const jamPollTimerRef = useRef<number | null>(null);
-  const jamPollBusyRef = useRef(false);
   const jamLastIdRef = useRef<string | null>(null);
   const jamSeenIdsRef = useRef<Set<string>>(new Set());
   const jamPeersMapRef = useRef<Map<string, JamPeer & { lastSeen: number }>>(new Map());
@@ -439,10 +487,12 @@ export default function App() {
   }, [view]);
 
   const loadDynamicHome = async () => {
+    const reqId = ++homeReqIdRef.current;
     setLoadingHome(true);
     setActiveMood("For You");
     try {
       const shelves = await buildDynamicHomeFeed();
+      if (homeReqIdRef.current !== reqId) return;
       setHomeShelves(
         shelves.map((s) => ({
           id: s.id,
@@ -452,9 +502,11 @@ export default function App() {
         }))
       );
     } catch {
-      showToast("Home feed load nahi hua — search karke play karo.");
+      if (homeReqIdRef.current === reqId) {
+        showToast("Home feed load nahi hua — search karke play karo.");
+      }
     } finally {
-      setLoadingHome(false);
+      if (homeReqIdRef.current === reqId) setLoadingHome(false);
     }
   };
 
@@ -463,10 +515,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (ytErrTimerRef.current) window.clearTimeout(ytErrTimerRef.current);
+      if (suppressClickTimerRef.current) window.clearTimeout(suppressClickTimerRef.current);
+      if (jamSeekTimerRef.current) window.clearTimeout(jamSeekTimerRef.current);
+      for (const u of blobUrlsRef.current) {
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+      blobUrlsRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
     invoke<boolean>("is_yt_engine_ready")
       .then((ready) => {
         if (ready) {
           ytReadyRef.current = true;
+          setYtApiFailed(false);
           sendToYtBridge({ cmd: "volume", volume: effVolRef.current });
           if (pendingYtIdRef.current) {
             sendToYtBridge({ cmd: "load", videoId: pendingYtIdRef.current });
@@ -476,33 +542,58 @@ export default function App() {
       })
       .catch(() => {});
 
+    const unlistenTruncated = listen<{ limit: number; folder: string }>(
+      "wav-scan-truncated",
+      (ev) => {
+        showToast(`Showing first ${ev.payload.limit} tracks from ${ev.payload.folder}.`);
+      }
+    );
+
     const unlistenPromise = listen<any>("dhwave-yt-event", (ev) => {
       const d = ev.payload;
       if (!d) return;
 
       if (d.type === "ready") {
         ytReadyRef.current = true;
+        setYtApiFailed(false);
         sendToYtBridge({ cmd: "volume", volume: effVolRef.current });
         if (pendingYtIdRef.current) {
           sendToYtBridge({ cmd: "load", videoId: pendingYtIdRef.current });
           pendingYtIdRef.current = null;
         }
+      } else if (d.type === "api_error") {
+        ytReadyRef.current = false;
+        setYtApiFailed(true);
+        setIsPlaying(false);
+        setIsBuffering(false);
+        showToast("YouTube engine blocked or offline — Retry ya Local audio use karo.");
       } else if (d.type === "state") {
         if (d.state === 1) {
+          if (ytErrTimerRef.current) {
+            window.clearTimeout(ytErrTimerRef.current);
+            ytErrTimerRef.current = null;
+          }
           consecutiveErrRef.current = 0;
+          setIsBuffering(false);
           setIsPlaying(true);
+        } else if (d.state === 3) {
+          setIsBuffering(true);
         } else if (d.state === 2) {
+          setIsBuffering(false);
           setIsPlaying(false);
         } else if (d.state === 0) {
+          setIsBuffering(false);
           if (Date.now() - lastAdvanceAtRef.current < 1800) return;
           lastAdvanceAtRef.current = Date.now();
           handleTrackEndedRef.current();
         }
       } else if (d.type === "progress" && activeSourceRef.current === "ytmusic") {
-        const ct = Number(d.currentTime) || 0;
-        const dur = Number(d.duration) || 0;
+        if (Date.now() - trackLoadedAtRef.current < 850) return;
+        const ct = Number(d.currentTime);
+        const dur = Number(d.duration);
+        if (!isFinite(ct) || ct < 0) return;
         setCurrentTime(ct);
-        if (dur > 0) setDuration(dur);
+        if (isFinite(dur) && dur > 0) setDuration(dur);
 
         const { a, b } = loopRef.current;
         if (a !== null && b !== null && b > a + 0.5 && ct >= b) {
@@ -511,25 +602,38 @@ export default function App() {
         }
       } else if (d.type === "error") {
         consecutiveErrRef.current += 1;
+        setIsBuffering(false);
         setIsPlaying(false);
+        if (ytErrTimerRef.current) window.clearTimeout(ytErrTimerRef.current);
         if (consecutiveErrRef.current >= 3) {
           showToast(`Playback blocked (YT ${d.code}) — koi aur version try karo.`);
         } else {
           showToast(`Track restricted (YT ${d.code}) — skipping to next...`);
-          setTimeout(() => playNextRef.current(), 900);
+          ytErrTimerRef.current = window.setTimeout(() => {
+            ytErrTimerRef.current = null;
+            playNextRef.current();
+          }, 900);
         }
       }
     });
 
     return () => {
+      unlistenTruncated.then((fn) => fn()).catch(() => {});
       unlistenPromise.then((fn) => fn()).catch(() => {});
     };
   }, []);
 
   useEffect(() => {
     if (!currentTrack) return;
+    let cancelled = false;
+    if (ytErrTimerRef.current) {
+      window.clearTimeout(ytErrTimerRef.current);
+      ytErrTimerRef.current = null;
+    }
+    trackLoadedAtRef.current = Date.now();
     setCurrentTime(0);
     setDuration(0);
+    setIsBuffering(false);
     setLoopA(null);
     setLoopB(null);
     setBookmarks(loadBookmarks(getTrackKey(currentTrack)));
@@ -544,7 +648,31 @@ export default function App() {
       0,
       true
     );
-    setWrapped(loadWrapped());
+    if (viewRef.current === "wrapped") setWrapped(loadWrapped());
+
+    const startLocalAudio = (streamUrl: string) => {
+      if (cancelled) return;
+      pendingYtIdRef.current = null;
+      sendToYtBridge({ cmd: "pause" });
+      const audio = audioRef.current;
+      if (audio) {
+        audioEngine.attachLocalAudio(audio);
+        audioEngine.resume();
+        audio.src = streamUrl;
+        audio.volume = muted ? 0 : (crossfadeEnabled ? Math.min(0.25, volume / 100) : volume / 100);
+        audio
+          .play()
+          .then(() => {
+            if (!cancelled) {
+              consecutiveErrRef.current = 0;
+              setIsPlaying(true);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) setIsPlaying(false);
+          });
+      }
+    };
 
     const offlineHit =
       currentTrack.source === "ytmusic" && currentTrack.ytId
@@ -558,30 +686,58 @@ export default function App() {
     crossfadeLockRef.current = null;
     lastSentFadeVolRef.current = -1;
     if (localStreamUrl) {
-      pendingYtIdRef.current = null;
-      sendToYtBridge({ cmd: "pause" });
-      const audio = audioRef.current;
-      if (audio) {
-        audioEngine.attachLocalAudio(audio);
-        audioEngine.resume();
-        audio.src = localStreamUrl;
-        audio.volume = muted ? 0 : (crossfadeEnabled ? Math.min(0.25, volume / 100) : volume / 100);
-        audio.play().catch(() => {});
-        setIsPlaying(true);
-      }
+      startLocalAudio(localStreamUrl);
+    } else if (currentTrack.source === "local" && currentTrack.localPath) {
+      invoke<ResolvedLocalUrls[]>("resolve_local_paths", { paths: [currentTrack.localPath] })
+        .then((res) => {
+          if (cancelled) return;
+          const hit = res[0];
+          if (!hit) {
+            showToast(`Local file not found: ${currentTrack.title}`);
+            setIsPlaying(false);
+            return;
+          }
+          setQueue((prev) =>
+            prev.map((t) =>
+              t.uid === currentTrack.uid
+                ? {
+                    ...t,
+                    localUrl: hit.stream_url,
+                    thumbnail: hit.cover_url || t.thumbnail,
+                    dataThumbnail: hit.cover_url || t.dataThumbnail,
+                  }
+                : t
+            )
+          );
+          startLocalAudio(hit.stream_url);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            showToast(`Could not open local file: ${currentTrack.title}`);
+            setIsPlaying(false);
+          }
+        });
     } else if (currentTrack.source === "ytmusic" && currentTrack.ytId) {
       audioRef.current?.pause();
       if (ytReadyRef.current) {
         sendToYtBridge({ cmd: "load", videoId: currentTrack.ytId });
       } else {
         pendingYtIdRef.current = currentTrack.ytId;
+        if (ytApiFailed) {
+          showToast("YouTube engine offline — retry karo ya Offline Vault use karo.");
+        }
       }
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [currentTrack?.uid]);
 
   useEffect(() => {
     if (!isPlaying || !currentTrack) return;
     const id = setInterval(() => {
+      if (isBufferingRef.current) return;
       recordListeningTick(
         {
           key: getTrackKey(currentTrack),
@@ -660,7 +816,11 @@ export default function App() {
           if (!cancelled && imgSrc) {
             setQueue((prev) =>
               prev.map((t) =>
-                t.uid === currentTrack.uid ? { ...t, dataThumbnail: imgSrc } : t
+                t.uid === currentTrack.uid
+                  ? { ...t, dataThumbnail: imgSrc }
+                  : t.dataThumbnail
+                  ? { ...t, dataThumbnail: undefined }
+                  : t
               )
             );
           }
@@ -682,6 +842,7 @@ export default function App() {
   useEffect(() => {
     const effVol = muted ? 0 : volume;
     lastSentFadeVolRef.current = effVol;
+    audioEngine.setMasterMuted(muted || volume === 0);
     if (audioRef.current) audioRef.current.volume = effVol / 100;
     if (ytReadyRef.current) {
       sendToYtBridge({ cmd: "volume", volume: effVol });
@@ -732,17 +893,20 @@ export default function App() {
   };
 
   const playNext = () => {
-    if (queue.length === 0) return;
+    const q = queueRef.current;
+    if (q.length === 0) return;
+    consecutiveErrRef.current = 0;
     setCurrentIndex((prev) => {
-      if (shuffleRef.current && queue.length > 1) {
-        return pickRandomNextIndex(prev, queue.length);
+      if (shuffleRef.current && q.length > 1) {
+        return pickRandomNextIndex(prev, q.length);
       }
-      return (prev + 1) % queue.length;
+      return (prev + 1) % q.length;
     });
   };
 
   const handleTrackEnded = () => {
-    if (queue.length === 0) return;
+    const q = queueRef.current;
+    if (q.length === 0) return;
     const mode = repeatModeRef.current;
     if (mode === "one") {
       crossfadeLockRef.current = null;
@@ -750,12 +914,13 @@ export default function App() {
       setPlaybackExplicit(true);
       return;
     }
-    if (shuffleRef.current && queue.length > 1) {
-      setCurrentIndex((prev) => pickRandomNextIndex(prev, queue.length));
+    if (shuffleRef.current && q.length > 1) {
+      setCurrentIndex((prev) => pickRandomNextIndex(prev, q.length));
       return;
     }
-    if (currentIndex + 1 < queue.length) {
-      setCurrentIndex(currentIndex + 1);
+    const idx = currentIndexRef.current;
+    if (idx + 1 < q.length) {
+      setCurrentIndex(idx + 1);
     } else if (mode === "all") {
       setCurrentIndex(0);
     } else {
@@ -764,26 +929,33 @@ export default function App() {
   };
 
   const playPrev = () => {
-    if (queue.length === 0) return;
+    const q = queueRef.current;
+    if (q.length === 0) return;
+    consecutiveErrRef.current = 0;
     if (currentTime > 4) {
       handleSeek(0);
       return;
     }
-    setCurrentIndex((prev) => (prev - 1 + queue.length) % queue.length);
+    setCurrentIndex((prev) => (prev - 1 + q.length) % q.length);
+  };
+
+  const toggleShuffle = () => {
+    const next = !shuffleRef.current;
+    setShuffle(next);
+    showToast(next ? "Shuffle On" : "Shuffle Off");
   };
 
   const cycleRepeatMode = () => {
-    setRepeatMode((m) => {
-      const next = m === "off" ? "all" : m === "all" ? "one" : "off";
-      showToast(
-        next === "one"
-          ? "Repeat One"
-          : next === "all"
-          ? "Repeat Queue"
-          : "Repeat Off"
-      );
-      return next;
-    });
+    const cur = repeatModeRef.current;
+    const next = cur === "off" ? "all" : cur === "all" ? "one" : "off";
+    setRepeatMode(next);
+    showToast(
+      next === "one"
+        ? "Repeat One"
+        : next === "all"
+        ? "Repeat Queue"
+        : "Repeat Off"
+    );
   };
 
   useEffect(() => {
@@ -794,6 +966,8 @@ export default function App() {
     setPlaybackRef.current = setPlaybackExplicit;
     handleSeekRef.current = handleSeek;
     handleTogglePillRef.current = handleTogglePill;
+    toggleShuffleRef.current = toggleShuffle;
+    cycleRepeatModeRef.current = cycleRepeatMode;
   });
 
   // Hydrate saved audio preferences once on mount
@@ -891,7 +1065,7 @@ export default function App() {
     };
   }, []);
 
-  // Pro Keyboard Shortcuts (Cmd/Ctrl+K, /, Arrows, M, S, R)
+  // Unified Pro Keyboard Shortcuts (Cmd/Ctrl+K, /, Space, Arrows, M, S, R, D, P)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -913,16 +1087,20 @@ export default function App() {
         return;
       }
 
-      if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTyping || modalsOpenRef.current || e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === "/") {
+      const lower = e.key.toLowerCase();
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (!e.repeat) togglePlayRef.current();
+      } else if (e.key === "/") {
         e.preventDefault();
         const input = document.querySelector<HTMLInputElement>("header input");
         input?.focus();
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         if (e.shiftKey) {
-          playNextRef.current();
+          if (!e.repeat) playNextRef.current();
         } else {
           const { currentTime: ct, duration: dur } = playbackMetaRef.current;
           handleSeekRef.current(dur > 0 ? Math.min(dur - 0.5, ct + 5) : ct + 5);
@@ -930,7 +1108,7 @@ export default function App() {
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         if (e.shiftKey) {
-          playPrevRef.current();
+          if (!e.repeat) playPrevRef.current();
         } else {
           const { currentTime: ct } = playbackMetaRef.current;
           handleSeekRef.current(Math.max(0, ct - 5));
@@ -943,15 +1121,16 @@ export default function App() {
         e.preventDefault();
         setMuted(false);
         setVolume((v) => Math.max(0, v - 5));
-      } else if (e.key === "m" || e.key === "M") {
+      } else if (lower === "m" && !e.repeat) {
         setMuted((m) => !m);
-      } else if (e.key === "s" || e.key === "S") {
-        setShuffle((prev) => {
-          showToast(!prev ? "Shuffle On" : "Shuffle Off");
-          return !prev;
-        });
-      } else if (e.key === "r" || e.key === "R") {
-        cycleRepeatMode();
+      } else if (lower === "s" && !e.repeat) {
+        toggleShuffleRef.current();
+      } else if (lower === "r" && !e.repeat) {
+        cycleRepeatModeRef.current();
+      } else if (lower === "d" && !e.repeat) {
+        setDeskMode((prev) => !prev);
+      } else if (lower === "p" && !e.repeat) {
+        handleTogglePillRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1028,12 +1207,16 @@ export default function App() {
     if (baseVol <= 0) return;
 
     const fadeInDur = Math.min(crossfadeSec, 2.5);
-    const remaining = duration > 0 ? duration - currentTime : 999;
+    const validDuration = isFinite(duration) && duration > 0;
+    const remaining = validDuration ? duration - currentTime : 999;
+    const settled = Date.now() - trackLoadedAtRef.current > 1200;
 
     let factor = 1;
-    if (currentTime < fadeInDur && duration > fadeInDur + 3) {
+    if (validDuration && currentTime < fadeInDur && duration > fadeInDur + 3) {
       factor = 0.2 + 0.8 * Math.max(0, currentTime / fadeInDur);
     } else if (
+      settled &&
+      validDuration &&
       queue.length > 1 &&
       loopA === null &&
       repeatMode !== "one" &&
@@ -1058,7 +1241,7 @@ export default function App() {
     } else if (ytReadyRef.current) {
       sendToYtBridge({ cmd: "volume", volume: scaled });
     }
-  }, [currentTime, duration, isPlaying, crossfadeEnabled, crossfadeSec, volume, muted, queue.length, loopA, currentTrack?.uid, usesLocalAudio]);
+  }, [currentTime, duration, isPlaying, crossfadeEnabled, crossfadeSec, volume, muted, queue.length, loopA, repeatMode, shuffle, currentIndex, currentTrack?.uid, usesLocalAudio]);
 
   // Offline Cache handlers
   const handleCacheTrackOffline = async (track: Track) => {
@@ -1122,6 +1305,7 @@ export default function App() {
     const mapped: Track[] = list.map((t) => ({
       uid: `loc-${t.path}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       source: "local",
+      localPath: t.path,
       localUrl: t.stream_url,
       format: t.format,
       title: t.title,
@@ -1141,6 +1325,7 @@ export default function App() {
       uid: `off-${t.yt_id}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       source: "local",
       ytId: t.yt_id,
+      localPath: t.file_path,
       localUrl: t.stream_url,
       format: "OFFLINE",
       title: t.title,
@@ -1158,6 +1343,7 @@ export default function App() {
     playTrackNextInQueue({
       uid: `loc-${t.path}-${Date.now()}`,
       source: "local",
+      localPath: t.path,
       localUrl: t.stream_url,
       format: t.format,
       title: t.title,
@@ -1252,8 +1438,10 @@ export default function App() {
         }
         setDragQueueIdx(null);
         setDragOverQueueIdx(null);
-        window.setTimeout(() => {
+        if (suppressClickTimerRef.current) window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = window.setTimeout(() => {
           suppressQueueClickRef.current = false;
+          suppressClickTimerRef.current = null;
         }, 80);
       }
     };
@@ -1264,6 +1452,13 @@ export default function App() {
   };
 
   const handleClearQueue = () => {
+    const keepUrl = currentTrack?.localUrl;
+    for (const t of queueRef.current) {
+      if (t.localUrl?.startsWith("blob:") && t.localUrl !== keepUrl) {
+        try { URL.revokeObjectURL(t.localUrl); } catch {}
+        blobUrlsRef.current.delete(t.localUrl);
+      }
+    }
     if (currentTrack) {
       setQueue([currentTrack]);
       setCurrentIndex(0);
@@ -1302,20 +1497,6 @@ export default function App() {
     );
   };
 
-  const jamWithTimeout = async (promise: Promise<any>, ms: number, label: string): Promise<any> => {
-    let timer = 0;
-    try {
-      return await Promise.race([
-        promise,
-        new Promise((_, reject) => {
-          timer = window.setTimeout(() => reject(new Error(label)), ms);
-        }),
-      ]);
-    } finally {
-      window.clearTimeout(timer);
-    }
-  };
-
   const publishJamEvent = async (code: string, data: Record<string, any>) => {
     const sid = jamSessionRef.current;
     const topic = jamTopicFromCode(code);
@@ -1325,9 +1506,16 @@ export default function App() {
       sentAt: data.sentAt ?? Date.now(),
     });
     try {
-      await jamWithTimeout(invoke("jam_publish", { topic, payload }), 6500, "Rust publish timeout");
+      await invoke("jam_publish", { topic, payload });
       return;
     } catch (rustErr) {
+      const rustStr = String(rustErr);
+      if (rustStr.includes("429")) {
+        if (jamSessionRef.current !== sid) return;
+        setJamStatus("error");
+        setJamError(rustStr);
+        return;
+      }
       const ac = new AbortController();
       const t = window.setTimeout(() => ac.abort(), 6000);
       try {
@@ -1341,7 +1529,7 @@ export default function App() {
       } catch (webErr) {
         if (jamSessionRef.current !== sid) return;
         setJamStatus("error");
-        setJamError(`Send failed (${String(rustErr)} | Web: ${String(webErr)})`);
+        setJamError(`Send failed (${rustStr} | Web: ${String(webErr)})`);
       } finally {
         window.clearTimeout(t);
       }
@@ -1370,12 +1558,20 @@ export default function App() {
     });
   };
 
-  const applyGuestSync = (msg: any) => {
+  const applyGuestSync = (msg: any, serverTimeSec = 0) => {
     if (!msg?.track?.ytId) return;
     setJamHostTrackTitle(msg.track.title || null);
-    const lag = msg.isPlaying
-      ? Math.min(8, Math.max(0, (Date.now() - (msg.sentAt || Date.now())) / 1000))
-      : 0;
+    let lag = 0;
+    if (msg.isPlaying) {
+      const now = Date.now();
+      if (serverTimeSec > 0 && jamLocalServerOffsetRef.current !== null) {
+        const estNowServerMs = now + jamLocalServerOffsetRef.current;
+        lag = (estNowServerMs - serverTimeSec * 1000) / 1000;
+      } else {
+        lag = (now - (msg.sentAt || now)) / 1000;
+      }
+      lag = Math.min(8, Math.max(0, lag));
+    }
     const targetSec = Math.max(0, (Number(msg.time) || 0) + lag);
     const cur = jamStateRef.current.track;
 
@@ -1408,17 +1604,36 @@ export default function App() {
     }
   };
 
-  const pollJamOnce = async (cleanCode: string) => {
-    if (jamPollBusyRef.current) return;
-    jamPollBusyRef.current = true;
-    const sid = jamSessionRef.current;
+  const stopJamPolling = () => {
+    if (jamPollTimerRef.current !== null) {
+      window.clearTimeout(jamPollTimerRef.current);
+      jamPollTimerRef.current = null;
+    }
+  };
+
+  const scheduleNextJamPoll = (cleanCode: string, sid: number, delayMs: number) => {
+    stopJamPolling();
+    if (jamSessionRef.current !== sid) return;
+    jamPollTimerRef.current = window.setTimeout(() => {
+      pollJamOnce(cleanCode, sid);
+    }, delayMs);
+  };
+
+  const pollJamOnce = async (cleanCode: string, sid: number) => {
+    if (jamSessionRef.current !== sid || jamPollInFlightSidRef.current === sid) return;
+    jamPollInFlightSidRef.current = sid;
+    let nextDelay = 2500;
     try {
       const since = jamLastIdRef.current || "10m";
       const topic = jamTopicFromCode(cleanCode);
       let items: { id: string; message: string; time: number }[] = [];
       try {
-        items = await jamWithTimeout(invoke("jam_poll", { topic, since }), 7000, "Rust poll timeout");
+        items = await invoke("jam_poll", { topic, since });
       } catch (rustErr) {
+        const rustStr = String(rustErr);
+        if (rustStr.includes("429")) {
+          throw new Error(rustStr);
+        }
         const ac = new AbortController();
         const t = window.setTimeout(() => ac.abort(), 6000);
         try {
@@ -1439,26 +1654,34 @@ export default function App() {
             } catch {}
           }
         } catch (webErr) {
-          throw new Error(`Rust: ${String(rustErr)} | Web: ${String(webErr)}`);
+          throw new Error(`Rust: ${rustStr} | Web: ${String(webErr)}`);
         } finally {
           window.clearTimeout(t);
         }
       }
 
       if (jamSessionRef.current !== sid) return;
+      jamBackoffMsRef.current = 2500;
       setJamStatus("connected");
       setJamError(null);
 
-      let latestSync: any = null;
+      let latestSync: { msg: any; serverTime: number } | null = null;
       let peersChanged = false;
 
       for (const item of items) {
+        if (item.time > 0) {
+          jamLocalServerOffsetRef.current = item.time * 1000 - Date.now();
+        }
         jamLastIdRef.current = item.id;
         if (jamSeenIdsRef.current.has(item.id)) continue;
         jamSeenIdsRef.current.add(item.id);
         if (jamSeenIdsRef.current.size > 300) {
-          jamSeenIdsRef.current.clear();
-          jamSeenIdsRef.current.add(item.id);
+          const iter = jamSeenIdsRef.current.values();
+          for (let i = 0; i < 100; i++) {
+            const oldest = iter.next().value;
+            if (oldest !== undefined) jamSeenIdsRef.current.delete(oldest);
+            else break;
+          }
         }
 
         try {
@@ -1508,39 +1731,43 @@ export default function App() {
               { id: item.id, sender: msg.sender || "Friend", text: String(msg.text), ts: Date.now() },
             ]);
           } else if (msg.type === "sync" && jamStateRef.current.role === "guest") {
-            latestSync = msg;
+            latestSync = { msg, serverTime: item.time || 0 };
           }
         } catch {}
       }
 
       if (peersChanged) syncJamPeersUI();
-      if (latestSync && Date.now() - (latestSync.sentAt || Date.now()) < 180000) {
-        applyGuestSync(latestSync);
+      if (latestSync && Date.now() - (latestSync.msg.sentAt || Date.now()) < 180000) {
+        applyGuestSync(latestSync.msg, latestSync.serverTime);
       }
     } catch (err) {
       if (jamSessionRef.current !== sid) return;
+      const errStr = String(err);
+      const is429 = errStr.includes("429");
+      jamBackoffMsRef.current = Math.min(30000, is429 ? Math.max(8000, jamBackoffMsRef.current * 2) : jamBackoffMsRef.current * 2);
+      nextDelay = jamBackoffMsRef.current;
       setJamStatus("error");
-      setJamError(String(err));
+      setJamError(errStr);
     } finally {
-      jamPollBusyRef.current = false;
-    }
-  };
-
-  const stopJamPolling = () => {
-    if (jamPollTimerRef.current !== null) {
-      window.clearInterval(jamPollTimerRef.current);
-      jamPollTimerRef.current = null;
+      if (jamPollInFlightSidRef.current === sid) {
+        jamPollInFlightSidRef.current = null;
+      }
+      if (jamSessionRef.current === sid) {
+        scheduleNextJamPoll(cleanCode, sid, nextDelay);
+      }
     }
   };
 
   const connectJamRoom = (code: string, role: "host" | "guest") => {
-    jamSessionRef.current += 1;
+    const sid = ++jamSessionRef.current;
     stopJamPolling();
     const clean = code.toUpperCase().trim();
     jamLastIdRef.current = null;
     jamSeenIdsRef.current = new Set();
     jamPeersMapRef.current = new Map();
     jamPendingSyncRef.current = null;
+    jamBackoffMsRef.current = 2500;
+    jamLocalServerOffsetRef.current = null;
     setJamRoomCode(clean);
     setJamRole(role);
     setJamPeers([]);
@@ -1552,11 +1779,7 @@ export default function App() {
     const sender = jamUserName || (role === "host" ? "Host" : "Guest");
     publishJamEvent(clean, { type: "join", sender, role });
     if (role === "host") broadcastHostSync(clean);
-    pollJamOnce(clean);
-
-    jamPollTimerRef.current = window.setInterval(() => {
-      pollJamOnce(clean);
-    }, 2500);
+    pollJamOnce(clean, sid);
 
     showToast(role === "host" ? `Jam Room ${clean} live!` : `Joining Jam Room ${clean}...`);
   };
@@ -1570,6 +1793,10 @@ export default function App() {
 
   const handleLeaveJamRoom = () => {
     jamSessionRef.current += 1;
+    if (jamSeekTimerRef.current) {
+      window.clearTimeout(jamSeekTimerRef.current);
+      jamSeekTimerRef.current = null;
+    }
     if (jamRoomCode) {
       publishJamEvent(jamRoomCode, {
         type: "leave",
@@ -1705,24 +1932,6 @@ export default function App() {
     }
   };
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || posterLines || addModalTrack)
-        return;
-      if (e.code === "Space") {
-        e.preventDefault();
-        togglePlay();
-      } else if (e.key.toLowerCase() === "d" && !e.metaKey && !e.ctrlKey) {
-        setDeskMode((prev) => !prev);
-      } else if (e.key.toLowerCase() === "p" && !e.metaKey && !e.ctrlKey) {
-        handleTogglePill();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  });
-
   const handleSeek = (sec: number) => {
     setCurrentTime(sec);
     if (jamStateRef.current.role === "host" && jamStateRef.current.code) {
@@ -1737,7 +1946,7 @@ export default function App() {
     }
   };
 
-  // Play Next: insert right after currently playing track!
+  // Play Next: insert right after currently playing track (no side effects inside updater)
   const playTrackNextInQueue = (track: Track) => {
     const fresh: Track = {
       ...track,
@@ -1745,15 +1954,16 @@ export default function App() {
         .toString(36)
         .slice(2, 5)}`,
     };
-    setQueue((prev) => {
-      if (prev.length === 0 || currentIndex < 0) {
-        setCurrentIndex(0);
-        return [fresh];
-      }
+    const prev = queueRef.current;
+    const idx = currentIndexRef.current;
+    if (prev.length === 0 || idx < 0) {
+      setQueue([fresh]);
+      setCurrentIndex(0);
+    } else {
       const next = [...prev];
-      next.splice(currentIndex + 1, 0, fresh);
-      return next;
-    });
+      next.splice(idx + 1, 0, fresh);
+      setQueue(next);
+    }
     showToast(`Playing next: ${track.title}`);
   };
 
@@ -1762,11 +1972,9 @@ export default function App() {
       ...track,
       uid: `${track.source}-${track.ytId || track.title}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
-    setQueue((prev) => {
-      const next = [...prev, fresh];
-      if (currentIndex === -1) setCurrentIndex(0);
-      return next;
-    });
+    const next = [...queueRef.current, fresh];
+    setQueue(next);
+    if (currentIndexRef.current === -1) setCurrentIndex(0);
     showToast(`Added to queue: ${track.title}`);
   };
 
@@ -1864,13 +2072,36 @@ export default function App() {
     }
   };
 
-  const handlePlayPlaylist = (
+  const handlePlayPlaylist = async (
     plTracks: PlaylistTrack[],
     startIndex = 0,
     shuffleMode = false
   ) => {
     if (plTracks.length === 0) return;
     let mapped = plTracks.map(fromPlaylistTrack);
+    const localPaths = mapped
+      .filter((t) => t.source === "local" && t.localPath)
+      .map((t) => t.localPath as string);
+    if (localPaths.length > 0) {
+      try {
+        const resolved = await invoke<ResolvedLocalUrls[]>("resolve_local_paths", {
+          paths: localPaths,
+        });
+        const map = new Map(resolved.map((r) => [r.path, r]));
+        mapped = mapped.map((t) => {
+          if (t.localPath && map.has(t.localPath)) {
+            const hit = map.get(t.localPath)!;
+            return {
+              ...t,
+              localUrl: hit.stream_url,
+              thumbnail: hit.cover_url || t.thumbnail,
+              dataThumbnail: hit.cover_url || t.dataThumbnail,
+            };
+          }
+          return t;
+        });
+      } catch {}
+    }
     if (shuffleMode) {
       mapped = [...mapped].sort(() => Math.random() - 0.5);
       startIndex = 0;
@@ -1921,7 +2152,11 @@ export default function App() {
   // Debounced live search recommendations as you type
   useEffect(() => {
     const trimmed = query.trim();
-    if (!sugOpen) return;
+    if (!sugOpen) {
+      sugReqIdRef.current += 1;
+      setSugLoading(false);
+      return;
+    }
     if (trimmed.length < 2 || trimmed.startsWith("http")) {
       setSugQueries([]);
       setSugTracks([]);
@@ -1997,18 +2232,20 @@ export default function App() {
     }
 
     saveRecentSearch(trimmed);
+    const reqId = ++searchReqIdRef.current;
     setSearching(true);
     setView("search");
     try {
       const res = await invoke<RawMusicTrack[]>("search_yt_music", {
         query: trimmed,
       });
+      if (searchReqIdRef.current !== reqId) return;
       setSearchResults(res.map(toTrack));
       if (res.length === 0) showToast("Koi song nahi mila.");
     } catch (err) {
-      showToast(`Search error: ${String(err)}`);
+      if (searchReqIdRef.current === reqId) showToast(`Search error: ${String(err)}`);
     } finally {
-      setSearching(false);
+      if (searchReqIdRef.current === reqId) setSearching(false);
     }
   };
 
@@ -2029,12 +2266,14 @@ export default function App() {
       loadDynamicHome();
       return;
     }
+    const reqId = ++homeReqIdRef.current;
     setActiveMood(label);
     setLoadingHome(true);
     try {
       const res = await invoke<RawMusicTrack[]>("search_yt_music", {
         query: moodQuery,
       });
+      if (homeReqIdRef.current !== reqId) return;
       const shuffled = [...res].sort(() => Math.random() - 0.5);
       setHomeShelves([
         {
@@ -2045,9 +2284,9 @@ export default function App() {
         },
       ]);
     } catch {
-      showToast("Mood songs load nahi hue.");
+      if (homeReqIdRef.current === reqId) showToast("Mood songs load nahi hue.");
     } finally {
-      setLoadingHome(false);
+      if (homeReqIdRef.current === reqId) setLoadingHome(false);
     }
   };
 
@@ -2058,10 +2297,12 @@ export default function App() {
     const localTracks: Track[] = files.map((file) => {
       const ext = file.name.split(".").pop()?.toUpperCase() || "AUDIO";
       const cleanTitle = file.name.replace(/\.[^/.]+$/, "");
+      const blobUrl = URL.createObjectURL(file);
+      blobUrlsRef.current.add(blobUrl);
       return {
         uid: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         source: "local",
-        localUrl: URL.createObjectURL(file),
+        localUrl: blobUrl,
         format: ext,
         title: cleanTitle,
         artist: "Local Lossless",
@@ -2069,25 +2310,36 @@ export default function App() {
       };
     });
 
-    setQueue((prev) => {
-      const startIdx = prev.length;
-      const next = [...prev, ...localTracks];
-      if (currentIndex === -1) setCurrentIndex(startIdx);
-      return next;
-    });
+    const prev = queueRef.current;
+    const startIdx = prev.length;
+    setQueue([...prev, ...localTracks]);
+    if (currentIndexRef.current === -1) setCurrentIndex(startIdx);
     setView("player");
     e.target.value = "";
   };
 
   const removeFromQueue = (idx: number) => {
-    setQueue((prev) => prev.filter((_, i) => i !== idx));
-    if (idx === currentIndex) {
-      setIsPlaying(false);
-      audioRef.current?.pause();
-      if (ytReadyRef.current) sendToYtBridge({ cmd: "pause" });
-      setCurrentIndex(-1);
-    } else if (idx < currentIndex) {
-      setCurrentIndex((prev) => prev - 1);
+    const prev = queueRef.current;
+    const cur = currentIndexRef.current;
+    const removed = prev[idx];
+    if (!removed) return;
+    if (removed.localUrl?.startsWith("blob:")) {
+      try { URL.revokeObjectURL(removed.localUrl); } catch {}
+      blobUrlsRef.current.delete(removed.localUrl);
+    }
+    const next = prev.filter((_, i) => i !== idx);
+    setQueue(next);
+    if (idx === cur) {
+      if (next.length === 0) {
+        setIsPlaying(false);
+        audioRef.current?.pause();
+        sendToYtBridge({ cmd: "pause" });
+        setCurrentIndex(-1);
+      } else {
+        setCurrentIndex(Math.min(idx, next.length - 1));
+      }
+    } else if (idx < cur) {
+      setCurrentIndex(cur - 1);
     }
   };
 
@@ -2113,10 +2365,37 @@ export default function App() {
             setCurrentTime(a);
           }
         }}
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
-        onEnded={() => { if (Date.now() - lastAdvanceAtRef.current < 1800) return; lastAdvanceAtRef.current = Date.now(); handleTrackEnded(); }}
-        onPlay={() => setIsPlaying(true)}
+        onLoadedMetadata={(e) => {
+          const dur = e.currentTarget.duration;
+          if (isFinite(dur) && dur > 0) setDuration(dur);
+        }}
+        onEnded={() => {
+          if (Date.now() - lastAdvanceAtRef.current < 1800) return;
+          lastAdvanceAtRef.current = Date.now();
+          handleTrackEnded();
+        }}
+        onPlay={() => {
+          setIsBuffering(false);
+          setIsPlaying(true);
+        }}
         onPause={() => setIsPlaying(false)}
+        onWaiting={() => setIsBuffering(true)}
+        onCanPlay={() => setIsBuffering(false)}
+        onError={() => {
+          setIsBuffering(false);
+          setIsPlaying(false);
+          consecutiveErrRef.current += 1;
+          if (ytErrTimerRef.current) window.clearTimeout(ytErrTimerRef.current);
+          if (consecutiveErrRef.current >= 3) {
+            showToast("Audio file unreadable ya missing hai.");
+          } else {
+            showToast("Audio load error — next track try kar raha hoon...");
+            ytErrTimerRef.current = window.setTimeout(() => {
+              ytErrTimerRef.current = null;
+              playNextRef.current();
+            }, 900);
+          }
+        }}
       />
 
       <input
@@ -2154,6 +2433,22 @@ export default function App() {
         onToast={showToast}
       />
 
+      {ytApiFailed && (
+        <div className="fixed bottom-20 right-5 z-40 flex items-center gap-2.5 rounded-full border border-amber-400/35 bg-[#1b160c]/95 px-4 py-1.5 text-xs text-amber-200 shadow-xl backdrop-blur-xl">
+          <span>YouTube engine offline</span>
+          <button
+            onClick={() => {
+              setYtApiFailed(false);
+              invoke("reload_yt_engine").catch(() => {});
+              showToast("Retrying YouTube engine...");
+            }}
+            className="rounded-full bg-amber-300 px-2.5 py-0.5 text-[11px] font-semibold text-black hover:bg-amber-200"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {deskMode && (
         <DeskMode accent={palette.colors[0] || [120, 185, 255]}
           track={
@@ -2163,10 +2458,12 @@ export default function App() {
                   artist: currentTrack.artist,
                   album: currentTrack.album,
                   art: activeArt,
+                  ytId: currentTrack.ytId,
                 }
               : null
           }
           isPlaying={isPlaying}
+          isBuffering={isBuffering}
           currentTime={currentTime}
           duration={duration}
           lyrics={lyrics}
@@ -2940,7 +3237,8 @@ export default function App() {
                     <div className="mb-3">
                       <VinylDisc
                         coverUrl={activeArt}
-                        isPlaying={isPlaying}
+                        ytId={currentTrack?.ytId}
+                        isPlaying={isPlaying && !deskMode}
                         size={232}
                         accent={palette.colors[0] || [120, 185, 255]}
                       />
@@ -2962,7 +3260,7 @@ export default function App() {
 
                   <div className="mb-3 w-full max-w-[260px] opacity-90">
                     <AudioVisualizer
-                      isPlaying={isPlaying}
+                      isPlaying={isPlaying && !deskMode}
                       accent={palette.colors[0] || [120, 185, 255]}
                       height={32}
                       bars={30}
@@ -3031,12 +3329,7 @@ export default function App() {
 
                   <div className="mt-3 flex items-center gap-6">
                     <button
-                      onClick={() => {
-                        setShuffle((prev) => {
-                          showToast(!prev ? "Shuffle On" : "Shuffle Off");
-                          return !prev;
-                        });
-                      }}
+                      onClick={toggleShuffle}
                       title="Shuffle (S)"
                       className={`relative transition hover:scale-110 ${
                         shuffle ? "text-emerald-300" : "text-white/45 hover:text-white/85"
@@ -3240,7 +3533,8 @@ export default function App() {
                         lyrics={lyrics}
                         loading={loadingLyrics}
                         currentTime={currentTime}
-                        isPlaying={isPlaying}
+                        isPlaying={isPlaying && !deskMode}
+                        isBuffering={isBuffering}
                         trackTitle={currentTrack?.title || ""}
                         trackArtist={currentTrack?.artist || ""}
                         onSeek={handleSeek}
@@ -3251,10 +3545,20 @@ export default function App() {
                             try {
                               const raw = localStorage.getItem("dhwave_lyric_overrides_v1");
                               const map = raw ? JSON.parse(raw) : {};
-                              map[getTrackKey(currentTrack)] = parsed;
-                              localStorage.setItem("dhwave_lyric_overrides_v1", JSON.stringify(map));
+                              const safeMap: Record<string, ParsedLyrics> =
+                                map && typeof map === "object" && !Array.isArray(map) ? map : {};
+                              safeMap[getTrackKey(currentTrack)] = parsed;
+                              const keys = Object.keys(safeMap);
+                              if (keys.length > 100) {
+                                for (const oldKey of keys.slice(0, keys.length - 100)) {
+                                  delete safeMap[oldKey];
+                                }
+                              }
+                              localStorage.setItem("dhwave_lyric_overrides_v1", JSON.stringify(safeMap));
                               showToast("Lyrics updated & saved for this song!");
-                            } catch {}
+                            } catch {
+                              showToast("Storage full — lyric override session tak hi rahega.");
+                            }
                           }
                         }}
                       />
@@ -3378,12 +3682,7 @@ export default function App() {
 
             <div className="flex items-center gap-4">
               <button
-                onClick={() => {
-                  setShuffle((prev) => {
-                    showToast(!prev ? "Shuffle On" : "Shuffle Off");
-                    return !prev;
-                  });
-                }}
+                onClick={toggleShuffle}
                 title="Shuffle (S)"
                 className={`transition ${
                   shuffle ? "text-emerald-300" : "text-white/45 hover:text-white"

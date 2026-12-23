@@ -15,6 +15,7 @@ export type AmbientKey = "rain" | "vinyl" | "cafe";
 class WavAudioEngine {
   private ctx: AudioContext | null = null;
   private attachedEl: HTMLAudioElement | null = null;
+  private failedEl: HTMLAudioElement | null = null;
   private eqNodes: BiquadFilterNode[] = [];
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
@@ -23,7 +24,9 @@ class WavAudioEngine {
   private freqBuf: Uint8Array | null = null;
 
   private ambientGains: Partial<Record<AmbientKey, GainNode>> = {};
+  private ambientLevels: Record<AmbientKey, number> = { rain: 0, vinyl: 0, cafe: 0 };
   private ambientStarted: Partial<Record<AmbientKey, boolean>> = {};
+  private masterMuted = false;
 
   private currentGains: number[] = [...EQ_PRESETS.flat.gains];
   private currentReverb: ReverbPreset = "off";
@@ -47,7 +50,7 @@ class WavAudioEngine {
   }
 
   public attachLocalAudio(el: HTMLAudioElement | null) {
-    if (!el || this.attachedEl === el) return;
+    if (!el || this.attachedEl === el || this.failedEl === el) return;
     const ctx = this.ensureContext();
 
     try {
@@ -94,8 +97,9 @@ class WavAudioEngine {
 
       this.analyser.connect(ctx.destination);
       this.setReverb(this.currentReverb, true);
-    } catch {
-      // Already connected during HMR
+    } catch (err) {
+      this.failedEl = el;
+      console.warn("Wav AudioEngine attach skipped:", err);
     }
   }
 
@@ -253,17 +257,33 @@ class WavAudioEngine {
     this.ambientStarted[key] = true;
   }
 
+  private applyAmbientGain(key: AmbientKey) {
+    const ctx = this.ctx;
+    const node = this.ambientGains[key];
+    if (!ctx || !node) return;
+    const level = this.masterMuted ? 0 : this.ambientLevels[key];
+    const maxGain = key === "vinyl" ? 0.55 : key === "cafe" ? 0.75 : 0.65;
+    node.gain.setTargetAtTime(level * level * maxGain, ctx.currentTime, 0.08);
+  }
+
+  public setMasterMuted(muted: boolean) {
+    if (this.masterMuted === muted) return;
+    this.masterMuted = muted;
+    (["rain", "vinyl", "cafe"] as AmbientKey[]).forEach((k) => this.applyAmbientGain(k));
+  }
+
   public setAmbientLevel(key: AmbientKey, level01: number) {
     const clamped = Math.max(0, Math.min(1, level01));
+    this.ambientLevels[key] = clamped;
     if (clamped > 0.005 && !this.ambientStarted[key]) {
       this.startAmbientLayer(key);
     }
     const ctx = this.ctx;
-    const node = this.ambientGains[key];
-    if (ctx && node) {
-      if (ctx.state === "suspended") ctx.resume().catch(() => {});
-      const maxGain = key === "vinyl" ? 0.55 : key === "cafe" ? 0.75 : 0.65;
-      node.gain.setTargetAtTime(clamped * clamped * maxGain, ctx.currentTime, 0.08);
+    if (ctx && this.ambientGains[key]) {
+      if (ctx.state === "suspended" && clamped > 0.005 && !this.masterMuted) {
+        ctx.resume().catch(() => {});
+      }
+      this.applyAmbientGain(key);
     }
   }
 }

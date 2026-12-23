@@ -13,5 +13,7 @@ if (isPillWindow) {
 }
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>{isPillWindow ? <DynamicPill /> : <ErrorBoundary><App /></ErrorBoundary>}</React.StrictMode>
+  <React.StrictMode>
+    <ErrorBoundary>{isPillWindow ? <DynamicPill /> : <App />}</ErrorBoundary>
+  </React.StrictMode>
 );

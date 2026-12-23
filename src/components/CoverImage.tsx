@@ -76,7 +76,9 @@ export function CoverImage({
   const handleError = async () => {
     const token = reqTokenRef.current;
 
-    if (stage === 0 && src && src.startsWith("http")) {
+    const isLoopback =
+      src?.startsWith("http://127.0.0.1") || src?.startsWith("http://localhost");
+    if (stage === 0 && src && src.startsWith("http") && !isLoopback) {
       setStage(1);
       try {
         const dataUrl = await fetchViaRustCached(src);

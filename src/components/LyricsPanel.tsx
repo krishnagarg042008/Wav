@@ -40,6 +40,7 @@ interface LyricsPanelProps {
   loading: boolean;
   currentTime: number;
   isPlaying: boolean;
+  isBuffering?: boolean;
   trackTitle?: string;
   trackArtist?: string;
   onSeek: (sec: number) => void;
@@ -130,6 +131,7 @@ export function LyricsPanel({
   loading,
   currentTime,
   isPlaying,
+  isBuffering = false,
   trackTitle = "",
   trackArtist = "",
   onSeek,
@@ -257,21 +259,23 @@ export function LyricsPanel({
     }
   };
 
+  const clockRunning = isPlaying && !isBuffering;
+
   useEffect(() => {
     const now = performance.now();
-    const predicted = isPlaying
+    const predicted = clockRunning
       ? anchorTimeRef.current + (now - anchorPerfRef.current) / 1000
       : anchorTimeRef.current;
 
-    if (!isPlaying || Math.abs(currentTime - predicted) > 0.28) {
+    if (!clockRunning || Math.abs(currentTime - predicted) > 0.28) {
       anchorTimeRef.current = currentTime;
       anchorPerfRef.current = now;
       setSmoothTime(currentTime);
     }
-  }, [currentTime, isPlaying]);
+  }, [currentTime, clockRunning]);
 
   useEffect(() => {
-    if (!isPlaying || !isSynced || lines.length === 0 || fixOpen) return;
+    if (!clockRunning || !isSynced || lines.length === 0 || fixOpen) return;
 
     let rafId = 0;
     let lastPush = 0;
@@ -285,7 +289,7 @@ export function LyricsPanel({
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, isSynced, lines.length, fixOpen]);
+  }, [clockRunning, isSynced, lines.length, fixOpen]);
 
   const effectiveTime = smoothTime + syncOffset;
   const activeIdx = getActiveLyricIndex(lines, effectiveTime, isSynced);
@@ -348,7 +352,7 @@ export function LyricsPanel({
 
   const handleQuickPoster = () => {
     if (selectedIndices.length > 0) {
-      const picked = selectedIndices
+      const picked = [...selectedIndices]
         .sort((a, b) => a - b)
         .map((i) =>
           lyricMode === "hindi" && hindiLines?.[i]

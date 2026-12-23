@@ -6,8 +6,7 @@ use souvlaki::{
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -290,11 +289,12 @@ pub fn update_os_media(
 
                 let should_update_pb = LAST_PLAY_STATE.with(|s| {
                     let mut guard = s.borrow_mut();
-                    let changed = guard.0 != payload.title
+                    let pb_key = format!("{}|{}|{}", payload.title, payload.artist, payload.duration.round() as i64);
+                    let changed = guard.0 != pb_key
                         || guard.1 != payload.is_playing
                         || (payload.position - guard.2).abs() >= 3.5;
                     if changed {
-                        *guard = (payload.title.clone(), payload.is_playing, payload.position);
+                        *guard = (pb_key, payload.is_playing, payload.position);
                     }
                     changed
                 });
@@ -343,8 +343,13 @@ enum DiscordCmd {
     Clear,
 }
 
+struct DiscordQueue {
+    pending: Mutex<Option<DiscordCmd>>,
+    cvar: Condvar,
+}
+
 pub struct DiscordRpcState {
-    tx: Mutex<Sender<DiscordCmd>>,
+    queue: Arc<DiscordQueue>,
 }
 
 #[cfg(unix)]
@@ -430,17 +435,35 @@ fn connect_discord(client_id: &str) -> Option<IpcStream> {
 }
 
 pub fn create_discord_rpc_state() -> DiscordRpcState {
-    let (tx, rx) = mpsc::channel::<DiscordCmd>();
+    let queue = Arc::new(DiscordQueue {
+        pending: Mutex::new(None),
+        cvar: Condvar::new(),
+    });
+    let worker_queue = Arc::clone(&queue);
 
     std::thread::spawn(move || {
         let mut conn: Option<IpcStream> = None;
         let mut active_client_id = String::new();
         let mut last_fail: Option<Instant> = None;
         let mut failed_cid = String::new();
-        let mut last_title = String::new();
         let mut nonce: u64 = 1;
 
-        while let Ok(cmd) = rx.recv() {
+        loop {
+            let cmd = {
+                let mut guard = match worker_queue.pending.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                while guard.is_none() {
+                    guard = match worker_queue.cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+                guard.take()
+            };
+
+            let Some(cmd) = cmd else { continue };
             match cmd {
                 DiscordCmd::Clear => {
                     if let Some(ref mut stream) = conn {
@@ -453,10 +476,10 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
                             },
                             "nonce": format!("wav-{}", nonce)
                         });
-                        if write_ipc_frame(stream, 1, &frame).is_err() {
+                        if write_ipc_frame(stream, 1, &frame).is_err()
+                            || read_ipc_frame(stream).is_err()
+                        {
                             conn = None;
-                        } else {
-                            let _ = read_ipc_frame(stream);
                         }
                     }
                 }
@@ -473,17 +496,17 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
                                 },
                                 "nonce": format!("wav-{}", nonce)
                             });
-                            let _ = write_ipc_frame(stream, 1, &frame);
-                            let _ = read_ipc_frame(stream);
+                            if write_ipc_frame(stream, 1, &frame).is_err()
+                                || read_ipc_frame(stream).is_err()
+                            {
+                                conn = None;
+                            }
                         }
                         continue;
                     }
 
-                    let title_changed = last_title != p.title;
-                    last_title = p.title.clone();
-
                     if conn.is_none() || active_client_id != cid {
-                        if !title_changed && failed_cid == cid {
+                        if failed_cid == cid {
                             if let Some(ts) = last_fail {
                                 if ts.elapsed() < Duration::from_secs(30) {
                                     continue;
@@ -497,6 +520,7 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
                             last_fail = Some(Instant::now());
                             continue;
                         } else {
+                            failed_cid.clear();
                             last_fail = None;
                         }
                     }
@@ -517,7 +541,12 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
                             }
                         });
 
-                        if p.is_playing && p.duration > 1.0 && p.position >= 0.0 {
+                        if p.is_playing
+                            && p.duration.is_finite()
+                            && p.position.is_finite()
+                            && p.duration > 1.0
+                            && p.position >= 0.0
+                        {
                             let start_ms = now_ms - (p.position * 1000.0) as i64;
                             let end_ms = start_ms + (p.duration * 1000.0) as i64;
                             activity["timestamps"] = json!({
@@ -562,26 +591,30 @@ pub fn create_discord_rpc_state() -> DiscordRpcState {
         }
     });
 
-    DiscordRpcState { tx: Mutex::new(tx) }
+    DiscordRpcState { queue }
 }
 
 #[tauri::command]
 pub fn update_discord_rpc(state: State<DiscordRpcState>, payload: DiscordRpcPayload) {
-    if let Ok(tx) = state.tx.lock() {
-        let _ = tx.send(DiscordCmd::Update(payload));
+    if let Ok(mut pending) = state.queue.pending.lock() {
+        *pending = Some(DiscordCmd::Update(payload));
+        state.queue.cvar.notify_one();
     }
 }
 
 #[tauri::command]
 pub fn clear_discord_rpc(state: State<DiscordRpcState>) {
-    if let Ok(tx) = state.tx.lock() {
-        let _ = tx.send(DiscordCmd::Clear);
+    if let Ok(mut pending) = state.queue.pending.lock() {
+        *pending = Some(DiscordCmd::Clear);
+        state.queue.cvar.notify_one();
     }
 }
 
 // =========================================================
-// 4. NATIVE IN-APP AUTO-UPDATER (non-blocking + atomic swap)
+// 4. NATIVE IN-APP AUTO-UPDATER (verified + streaming + atomic swap)
 // =========================================================
+
+const MAX_UPDATE_BYTES: u64 = 250 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UpdateInfo {
@@ -590,19 +623,212 @@ pub struct UpdateInfo {
     pub has_update: bool,
     pub release_notes: String,
     pub download_url: Option<String>,
+    pub sha256: Option<String>,
     pub release_page_url: String,
 }
 
-fn parse_semver(v: &str) -> (u64, u64, u64) {
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    is_stable: bool,
+    prerelease: Vec<String>,
+}
+
+fn parse_semver(v: &str) -> ParsedSemver {
     let clean = v.trim().trim_start_matches('v').trim_start_matches('V');
-    let mut parts = clean.split('.');
+    let no_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre_opt) = match no_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (no_build, None),
+    };
+    let mut parts = core.split('.');
     let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let patch = parts
-        .next()
-        .and_then(|s| s.split('-').next().and_then(|n| n.parse::<u64>().ok()))
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let prerelease = pre_opt
+        .map(|p| p.split('.').map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    ParsedSemver {
+        major,
+        minor,
+        patch,
+        is_stable: pre_opt.is_none(),
+        prerelease,
+    }
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    let l = parse_semver(latest);
+    let c = parse_semver(current);
+    let l_core = (l.major, l.minor, l.patch);
+    let c_core = (c.major, c.minor, c.patch);
+    if l_core != c_core {
+        return l_core > c_core;
+    }
+    if l.is_stable != c.is_stable {
+        return l.is_stable;
+    }
+    for (a, b) in l.prerelease.iter().zip(c.prerelease.iter()) {
+        if a == b {
+            continue;
+        }
+        return match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(an), Ok(bn)) => an > bn,
+            _ => a > b,
+        };
+    }
+    l.prerelease.len() > c.prerelease.len()
+}
+
+fn is_allowed_update_url(raw: &str) -> bool {
+    let parsed = match tauri::Url::parse(raw.trim()) {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+    host == "github.com"
+        || host.ends_with(".github.com")
+        || host.ends_with(".githubusercontent.com")
+}
+
+// Compact pure-Rust FIPS 180-4 SHA-256 (avoids extra crate dependency)
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{:08x}", word));
+        }
+        out
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_unique_update_dir() -> Result<PathBuf, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    (major, minor, patch)
+    let dir = std::env::temp_dir().join(format!("wav-update-{}-{}", std::process::id(), nanos));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Temp dir error: {}", e))?;
+    Ok(dir)
 }
 
 #[tauri::command]
@@ -610,14 +836,14 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = crate::shared_http_client();
 
-    let repos = ["krishnagarg042008/dhwave", "krishnagarg042008/wav"];
+    let repos = ["krishnagarg042008/wav", "krishnagarg042008/dhwave"];
 
     let mut release: Option<Value> = None;
     for repo in repos {
         let url = format!("https://api.github.com/repos/{}/releases/latest", repo);
         if let Ok(res) = client
             .get(&url)
-            .header("User-Agent", "Wav-Updater/1.1")
+            .header("User-Agent", "Wav-Updater/1.1.2")
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
@@ -637,7 +863,7 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         .and_then(|v| v.as_str())
         .unwrap_or(&current);
     let latest_clean = tag.trim_start_matches('v').trim_start_matches('V').to_string();
-    let has_update = parse_semver(&latest_clean) > parse_semver(&current);
+    let has_update = is_newer_version(&latest_clean, &current);
     let release_notes = rel
         .get("body")
         .and_then(|v| v.as_str())
@@ -646,10 +872,11 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
     let release_page_url = rel
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/krishnagarg042008/dhwave/releases/latest")
+        .unwrap_or("https://github.com/krishnagarg042008/wav/releases/latest")
         .to_string();
 
     let mut download_url: Option<String> = None;
+    let mut sha256: Option<String> = None;
     if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
         for asset in assets {
             let name = asset
@@ -660,20 +887,29 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
             let dl = asset
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
+                .filter(|u| is_allowed_update_url(u))
                 .map(|s| s.to_string());
+            let digest = asset
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
 
             #[cfg(target_os = "macos")]
             if name.ends_with(".dmg") {
                 download_url = dl;
+                sha256 = digest;
                 break;
             }
             #[cfg(target_os = "windows")]
             if name.ends_with("-setup.exe") || name.ends_with(".exe") {
                 download_url = dl;
+                sha256 = digest;
                 break;
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let _ = (name, dl);
+            let _ = (name, dl, digest);
         }
     }
 
@@ -683,19 +919,24 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         has_update,
         release_notes,
         download_url,
+        sha256,
         release_page_url,
     })
 }
 
 #[tauri::command]
-pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<String, String> {
-    if !download_url.starts_with("https://") {
-        return Err("Invalid update URL.".to_string());
+pub async fn install_app_update(
+    app: AppHandle,
+    download_url: String,
+    expected_sha256: Option<String>,
+) -> Result<String, String> {
+    if !is_allowed_update_url(&download_url) {
+        return Err("Blocked untrusted update URL.".to_string());
     }
 
     let _ = app.emit(
         "wav-update-progress",
-        json!({ "status": "Downloading update...", "percent": 15 }),
+        json!({ "status": "Downloading update...", "percent": 10 }),
     );
 
     let client = reqwest::Client::builder()
@@ -704,9 +945,9 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
         .build()
         .map_err(|e| e.to_string())?;
 
-    let res = client
+    let mut res = client
         .get(&download_url)
-        .header("User-Agent", "Wav-Updater/1.1")
+        .header("User-Agent", "Wav-Updater/1.1.2")
         .send()
         .await
         .map_err(|e| format!("Download failed: {}", e))?;
@@ -714,12 +955,52 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
     if !res.status().is_success() {
         return Err(format!("Download HTTP {}", res.status()));
     }
+    if res.content_length().unwrap_or(0) > MAX_UPDATE_BYTES {
+        return Err("Update package exceeds max allowed size.".to_string());
+    }
 
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading update file: {}", e))?
-        .to_vec();
+    let work_dir = create_unique_update_dir()?;
+    #[cfg(target_os = "macos")]
+    let pkg_path = work_dir.join("Wav-update.dmg");
+    #[cfg(target_os = "windows")]
+    let pkg_path = work_dir.join("Wav-update-setup.exe");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let pkg_path = work_dir.join("Wav-update.bin");
+
+    let mut file = std::fs::File::create(&pkg_path)
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            format!("Create temp update file failed: {}", e)
+        })?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+
+    while let Some(chunk) = res.chunk().await.map_err(|e| {
+        let _ = std::fs::remove_dir_all(&work_dir);
+        format!("Failed reading update file: {}", e)
+    })? {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_UPDATE_BYTES {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            return Err("Update package exceeds max allowed size.".to_string());
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            format!("Write update failed: {}", e)
+        })?;
+    }
+    let _ = file.flush();
+    drop(file);
+
+    if let Some(ref expected) = expected_sha256 {
+        let exp = expected.trim().to_lowercase();
+        let actual = hasher.finalize_hex();
+        if exp.len() == 64 && actual != exp {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            return Err("Update checksum mismatch — aborted for safety.".to_string());
+        }
+    }
 
     let _ = app.emit(
         "wav-update-progress",
@@ -730,30 +1011,31 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
     {
         let app_clone = app.clone();
         tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-            let dmg_path = PathBuf::from("/tmp/Wav-update.dmg");
-            let mnt_path = PathBuf::from("/tmp/wav-update-mnt");
-            std::fs::write(&dmg_path, &bytes).map_err(|e| format!("Write DMG failed: {}", e))?;
-
-            let _ = std::process::Command::new("hdiutil")
-                .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
-                .status();
+            let _cleanup = TempDirGuard(work_dir.clone());
+            let mnt_path = work_dir.join("mnt");
+            std::fs::create_dir_all(&mnt_path).map_err(|e| format!("Mount dir error: {}", e))?;
 
             let attach = std::process::Command::new("hdiutil")
                 .args([
                     "attach",
-                    "/tmp/Wav-update.dmg",
+                    pkg_path.to_string_lossy().as_ref(),
                     "-nobrowse",
                     "-quiet",
                     "-mountpoint",
-                    "/tmp/wav-update-mnt",
+                    mnt_path.to_string_lossy().as_ref(),
                 ])
                 .status()
                 .map_err(|e| format!("hdiutil attach failed: {}", e))?;
 
             if !attach.success() {
-                let _ = std::fs::remove_file(&dmg_path);
                 return Err("Could not mount update DMG.".to_string());
             }
+
+            let detach_dmg = || {
+                let _ = std::process::Command::new("hdiutil")
+                    .args(["detach", mnt_path.to_string_lossy().as_ref(), "-quiet"])
+                    .status();
+            };
 
             let mut app_bundle: Option<PathBuf> = None;
             if let Ok(entries) = std::fs::read_dir(&mnt_path) {
@@ -769,10 +1051,7 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
             let src_app = match app_bundle {
                 Some(p) => p,
                 None => {
-                    let _ = std::process::Command::new("hdiutil")
-                        .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
-                        .status();
-                    let _ = std::fs::remove_file(&dmg_path);
+                    detach_dmg();
                     return Err("No .app found inside update DMG.".to_string());
                 }
             };
@@ -791,17 +1070,22 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
                     staging_app.to_string_lossy().as_ref(),
                 ])
                 .status()
-                .map_err(|e| format!("Install copy failed: {}", e))?;
+                .map_err(|e| {
+                    detach_dmg();
+                    format!("Install copy failed: {}", e)
+                })?;
 
-            let _ = std::process::Command::new("hdiutil")
-                .args(["detach", "/tmp/wav-update-mnt", "-quiet"])
-                .status();
-            let _ = std::fs::remove_file(&dmg_path);
+            detach_dmg();
 
             if !cp.success() || !staging_app.is_dir() {
                 let _ = std::fs::remove_dir_all(&staging_app);
                 return Err("Could not copy Wav.app into /Applications.".to_string());
             }
+
+            // Clear quarantine attribute before swapping in
+            let _ = std::process::Command::new("xattr")
+                .args(["-cr", staging_app.to_string_lossy().as_ref()])
+                .status();
 
             let had_old = target_app.exists();
             if had_old {
@@ -823,18 +1107,15 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
                 let _ = std::fs::remove_dir_all(&backup_app);
             }
 
-            let _ = std::process::Command::new("xattr")
-                .args(["-cr", "/Applications/Wav.app"])
-                .status();
-
             let _ = app_clone.emit(
                 "wav-update-progress",
                 json!({ "status": "Relaunching Wav...", "percent": 100 }),
             );
 
-            let _ = std::process::Command::new("open")
+            std::process::Command::new("open")
                 .args(["-n", "/Applications/Wav.app"])
-                .spawn();
+                .spawn()
+                .map_err(|e| format!("Updated, but relaunch failed: {}", e))?;
 
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(700));
@@ -851,17 +1132,12 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
     {
         let app_clone = app.clone();
         tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-            let temp_dir = std::env::temp_dir();
-            let exe_path = temp_dir.join("Wav-update-setup.exe");
-            std::fs::write(&exe_path, &bytes)
-                .map_err(|e| format!("Write installer failed: {}", e))?;
-
             let _ = app_clone.emit(
                 "wav-update-progress",
                 json!({ "status": "Launching installer...", "percent": 100 }),
             );
 
-            std::process::Command::new(&exe_path)
+            std::process::Command::new(&pkg_path)
                 .spawn()
                 .map_err(|e| format!("Could not start installer: {}", e))?;
 
@@ -878,7 +1154,49 @@ pub async fn install_app_update(app: AppHandle, download_url: String) -> Result<
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = bytes;
+        let _ = std::fs::remove_dir_all(&work_dir);
         Err("Auto-install is supported on macOS and Windows.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_semver_ordering() {
+        assert!(is_newer_version("1.2.0", "1.1.2"));
+        assert!(is_newer_version("v1.2.0", "1.2.0-beta.1"));
+        assert!(is_newer_version("1.2.0-beta.2", "1.2.0-beta.1"));
+        assert!(!is_newer_version("1.2.0-beta.1", "1.2.0"));
+        assert!(!is_newer_version("1.1.2", "1.1.2"));
+    }
+
+    #[test]
+    fn test_allowed_update_urls() {
+        assert!(is_allowed_update_url(
+            "https://github.com/krishnagarg042008/wav/releases/download/v1.2.0/Wav.dmg"
+        ));
+        assert!(is_allowed_update_url(
+            "https://objects.githubusercontent.com/some/asset.dmg"
+        ));
+        assert!(!is_allowed_update_url("http://github.com/foo.dmg"));
+        assert!(!is_allowed_update_url("https://evil.example.com/Wav.dmg"));
+        assert!(!is_allowed_update_url("https://github.com.evil.com/Wav.dmg"));
+    }
+
+    #[test]
+    fn test_sha256_vectors() {
+        let h_empty = Sha256::new();
+        assert_eq!(
+            h_empty.finalize_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

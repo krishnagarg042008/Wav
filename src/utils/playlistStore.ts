@@ -3,6 +3,7 @@ export interface PlaylistTrack {
   source: "ytmusic" | "local";
   ytId?: string;
   localUrl?: string;
+  localPath?: string;
   format?: string;
   title: string;
   artist: string;
@@ -21,12 +22,30 @@ export interface UserPlaylist {
 
 const PLAYLISTS_KEY = "dhwave_playlists_v1";
 
+function isValidTrack(raw: unknown): raw is PlaylistTrack {
+  if (!raw || typeof raw !== "object") return false;
+  const t = raw as Partial<PlaylistTrack>;
+  return (
+    typeof t.id === "string" &&
+    (t.source === "ytmusic" || t.source === "local") &&
+    typeof t.title === "string" &&
+    typeof t.artist === "string"
+  );
+}
+
 export function loadPlaylists(): UserPlaylist[] {
   try {
     const raw = localStorage.getItem(PLAYLISTS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p): p is UserPlaylist => Boolean(p && typeof p === "object" && typeof p.id === "string" && typeof p.name === "string"))
+      .map((p) => ({
+        ...p,
+        createdAt: typeof p.createdAt === "number" && isFinite(p.createdAt) ? p.createdAt : Date.now(),
+        tracks: Array.isArray(p.tracks) ? p.tracks.filter(isValidTrack) : [],
+      }));
   } catch {
     return [];
   }
@@ -70,11 +89,15 @@ export function addTrackToPlaylist(
 ): UserPlaylist[] {
   const updated = loadPlaylists().map((p) => {
     if (p.id !== playlistId) return p;
-    const exists = p.tracks.some(
-      (t) =>
-        (t.ytId && track.ytId && t.ytId === track.ytId) ||
-        t.title.toLowerCase() === track.title.toLowerCase()
-    );
+    const exists = p.tracks.some((t) => {
+      if (t.ytId && track.ytId) return t.ytId === track.ytId;
+      if (t.localPath && track.localPath) return t.localPath === track.localPath;
+      return (
+        t.source === track.source &&
+        t.title.toLowerCase() === track.title.toLowerCase() &&
+        t.artist.toLowerCase() === track.artist.toLowerCase()
+      );
+    });
     if (exists) return p;
     return { ...p, tracks: [...p.tracks, track] };
   });

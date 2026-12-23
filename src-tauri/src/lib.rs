@@ -352,30 +352,55 @@ fn clean_track_meta(input: &str) -> String {
 }
 
 fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
+    let basic = s
+        .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace('\u{00a0}', " ")
+        .replace('\u{00a0}', " ");
+
+    // Decode remaining numeric entities (e.g. &#8217;, &#x2019;)
+    let mut out = String::with_capacity(basic.len());
+    let mut rest = basic.as_str();
+    while let Some(start) = rest.find("&#") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(semi) = after.find(';') {
+            if semi > 0 && semi <= 10 {
+                let code_str = &after[..semi];
+                let parsed = if let Some(hex) = code_str
+                    .strip_prefix('x')
+                    .or_else(|| code_str.strip_prefix('X'))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    code_str.parse::<u32>().ok()
+                };
+                if let Some(ch) = parsed.and_then(char::from_u32) {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_query_param(url: &str, key: &str) -> Option<String> {
-    let pat = format!("{}=", key);
-    let idx = url.find(&pat)?;
-    let rest = &url[idx + pat.len()..];
-    let end = rest
-        .find('&')
-        .or_else(|| rest.find('#'))
-        .unwrap_or(rest.len());
-    let val = &rest[..end];
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
+    let parsed = tauri::Url::parse(url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == key && !v.is_empty() {
+            return Some(v.into_owned());
+        }
     }
+    None
 }
 
 fn extract_script_json<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
@@ -653,7 +678,13 @@ async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
 
     // 1. YouTube Music / YouTube Playlist
     if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be" {
-        let list_id = extract_query_param(trimmed, "list")
+        let list_id: String = extract_query_param(trimmed, "list")
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect()
+            })
+            .filter(|s: &String| !s.is_empty())
             .ok_or_else(|| "Valid YouTube / YT Music playlist URL paste karo (list=... missing).".to_string())?;
         let browse_id = if list_id.starts_with("VL") {
             list_id
@@ -687,11 +718,12 @@ async fn import_playlist_url(url: String) -> Result<ImportedPlaylist, String> {
 
     // 2. Spotify Playlist (Public Embed JSON)
     if host == "open.spotify.com" || host == "spotify.com" || host.ends_with(".spotify.com") {
-        let playlist_id = trimmed
+        let playlist_id: String = trimmed
             .split("/playlist/")
             .nth(1)
             .map(|s| s.split(&['?', '/', '#'][..]).next().unwrap_or(""))
-            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect())
+            .filter(|s: &String| !s.is_empty())
             .ok_or_else(|| "Valid Spotify playlist link paste karo (open.spotify.com/playlist/...).".to_string())?;
 
         let embed_url = format!("https://open.spotify.com/embed/playlist/{}", playlist_id);
@@ -1285,8 +1317,7 @@ async fn fetch_ytm_lyrics(video_id: &str) -> (Option<String>, Option<String>) {
                     .into_iter()
                     .map(|(ms, line)| format!("{} {}", format_ms_to_lrc(ms), line))
                     .collect::<Vec<_>>()
-                    .join("
-");
+                    .join("\n");
                 return (Some(lrc), None);
             }
             if let Some(plain) = find_ytm_lyrics_text(&data) {
@@ -1358,7 +1389,7 @@ async fn fetch_kugou_synced(
         ("client", "pc".to_string()),
         ("keyword", keyword),
     ];
-    if duration > 15.0 {
+    if duration.is_finite() && duration > 15.0 {
         params.push(("duration", ((duration * 1000.0).round() as u64).to_string()));
     }
 
@@ -1547,208 +1578,304 @@ async fn fetch_lyrics(
     video_id: Option<String>,
 ) -> Result<LyricsResult, String> {
     let client = fast_http_client();
+    let safe_duration = if duration.is_finite() && duration > 0.0 {
+        duration
+    } else {
+        0.0
+    };
     let clean_title = clean_track_meta(&title);
     let primary_artist = primary_artist_name(&artist);
     let ignore_artist = is_label_or_generic_artist(&artist);
     let q_title_toks = lyric_tokens(&clean_title);
     let q_artist_toks = lyric_tokens(&artist);
+    let clean_album = clean_track_meta(&album);
 
-    // 1. LRCLIB Exact Match (Synced)
-    if !clean_title.is_empty() && !primary_artist.is_empty() && !ignore_artist {
-        let mut params: Vec<(&str, String)> = vec![
-            ("track_name", clean_title.clone()),
-            ("artist_name", primary_artist.clone()),
-        ];
-        if !album.trim().is_empty() {
-            params.push(("album_name", clean_track_meta(&album)));
-        }
-        if duration > 15.0 {
-            params.push(("duration", (duration.round() as i64).to_string()));
-        }
+    // Run independent primary sources concurrently (cuts worst-case latency from ~40s to ~6-10s)
+    let lrclib_exact_task = {
+        let client = client.clone();
+        let clean_title = clean_title.clone();
+        let primary_artist = primary_artist.clone();
+        let clean_album = clean_album.clone();
+        tauri::async_runtime::spawn(async move {
+            if clean_title.is_empty() || primary_artist.is_empty() || ignore_artist {
+                return None;
+            }
+            let mut params: Vec<(&str, String)> = vec![
+                ("track_name", clean_title),
+                ("artist_name", primary_artist),
+            ];
+            if !clean_album.is_empty() {
+                params.push(("album_name", clean_album));
+            }
+            if safe_duration > 15.0 {
+                params.push(("duration", (safe_duration.round() as i64).to_string()));
+            }
+            let res = client
+                .get("https://lrclib.net/api/get")
+                .header("User-Agent", "Wav/1.1.2 (Desktop Music Player)")
+                .query(&params)
+                .send()
+                .await
+                .ok()?;
+            if !res.status().is_success() {
+                return None;
+            }
+            let v = res.json::<Value>().await.ok()?;
+            let synced = v
+                .get("syncedLyrics")
+                .and_then(|s| s.as_str())
+                .filter(|s| has_lrc_timestamps(s))
+                .map(|s| s.to_string());
+            let plain = v
+                .get("plainLyrics")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string());
+            synced.map(|s| LyricsResult {
+                synced_lyrics: Some(s),
+                plain_lyrics: plain,
+                track_name: v
+                    .get("trackName")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.to_string()),
+                artist_name: v
+                    .get("artistName")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.to_string()),
+                source: "LRCLIB Exact".to_string(),
+            })
+        })
+    };
 
-        if let Ok(res) = client
-            .get("https://lrclib.net/api/get")
-            .header("User-Agent", "Wav/0.6.0 (Desktop Music Player)")
-            .query(&params)
-            .send()
-            .await
-        {
-            if res.status().is_success() {
-                if let Ok(v) = res.json::<Value>().await {
-                    let synced = v
-                        .get("syncedLyrics")
-                        .and_then(|s| s.as_str())
-                        .filter(|s| has_lrc_timestamps(s))
-                        .map(|s| s.to_string());
-                    let plain = v
-                        .get("plainLyrics")
-                        .and_then(|s| s.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string());
-
-                    if synced.is_some() {
-                        return Ok(LyricsResult {
-                            synced_lyrics: synced,
-                            plain_lyrics: plain,
-                            track_name: v.get("trackName").and_then(|s| s.as_str()).map(|s| s.to_string()),
-                            artist_name: v.get("artistName").and_then(|s| s.as_str()).map(|s| s.to_string()),
-                            source: "LRCLIB Exact".to_string(),
-                        });
-                    }
+    let ytm_task = {
+        let vid = video_id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(ref v) = vid {
+                if !v.trim().is_empty() {
+                    return fetch_ytm_lyrics(v).await;
                 }
             }
-        }
-    }
+            (None, None)
+        })
+    };
 
-    // 2. YouTube Music Official Timed Lyrics (Exact videoId -> 0% wrong song!)
-    let mut ytm_plain_backup: Option<String> = None;
-    if let Some(ref vid) = video_id {
-        if !vid.trim().is_empty() {
-            let (ytm_synced, ytm_plain) = fetch_ytm_lyrics(vid).await;
-            if ytm_synced.is_some() {
-                return Ok(LyricsResult {
-                    synced_lyrics: ytm_synced,
-                    plain_lyrics: None,
-                    track_name: Some(title),
-                    artist_name: Some(artist),
-                    source: "YT Music Synced".to_string(),
-                });
+    let lrclib_search_task = {
+        let client = client.clone();
+        let clean_title = clean_title.clone();
+        let primary_artist = primary_artist.clone();
+        let clean_album = clean_album.clone();
+        let q_title_toks = q_title_toks.clone();
+        let q_artist_toks = q_artist_toks.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut queries: Vec<String> = Vec::new();
+            if !clean_title.is_empty() && !primary_artist.is_empty() && !ignore_artist {
+                queries.push(format!("{} {}", clean_title, primary_artist));
             }
-            ytm_plain_backup = ytm_plain;
-        }
-    }
+            if !clean_title.is_empty() {
+                queries.push(clean_title.clone());
+            }
+            if !clean_title.is_empty()
+                && !clean_album.is_empty()
+                && clean_album.to_lowercase() != clean_title.to_lowercase()
+            {
+                queries.push(format!("{} {}", clean_title, clean_album));
+            }
 
-    // 3. LRCLIB Multi-Query Verified Search
-    let mut queries: Vec<String> = Vec::new();
-    if !clean_title.is_empty() && !primary_artist.is_empty() && !ignore_artist {
-        queries.push(format!("{} {}", clean_title, primary_artist));
-    }
-    if !clean_title.is_empty() {
-        queries.push(clean_title.clone());
-    }
-    let clean_album = clean_track_meta(&album);
-    if !clean_title.is_empty()
-        && !clean_album.is_empty()
-        && clean_album.to_lowercase() != clean_title.to_lowercase()
-    {
-        queries.push(format!("{} {}", clean_title, clean_album));
-    }
+            let mut best_synced: Option<(f64, Value)> = None;
+            let mut best_plain: Option<(f64, Value)> = None;
 
-    let mut lrclib_best_synced: Option<(f64, Value)> = None;
-    let mut lrclib_best_plain: Option<(f64, Value)> = None;
-
-    for q in queries {
-        if let Ok(res) = client
-            .get("https://lrclib.net/api/search")
-            .header("User-Agent", "Wav/0.6.0 (Desktop Music Player)")
-            .query(&[("q", q)])
-            .send()
-            .await
-        {
-            if res.status().is_success() {
-                if let Ok(Value::Array(items)) = res.json::<Value>().await {
-                    for item in items {
-                        let has_synced = item
-                            .get("syncedLyrics")
-                            .and_then(|s| s.as_str())
-                            .map(has_lrc_timestamps)
-                            .unwrap_or(false);
-                        let has_plain = item
-                            .get("plainLyrics")
-                            .and_then(|s| s.as_str())
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false);
-                        if !has_synced && !has_plain {
-                            continue;
-                        }
-                        let ct = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
-                        let ca = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
-                        let cd = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-
-                        if let Some(sc) = score_candidate_meta(
-                            ct,
-                            ca,
-                            cd,
-                            has_synced,
-                            &q_title_toks,
-                            &q_artist_toks,
-                            ignore_artist,
-                            duration,
-                        ) {
-                            if has_synced {
-                                if lrclib_best_synced.as_ref().map(|b| sc > b.0).unwrap_or(true) {
-                                    lrclib_best_synced = Some((sc, item));
+            for q in queries {
+                if let Ok(res) = client
+                    .get("https://lrclib.net/api/search")
+                    .header("User-Agent", "Wav/1.1.2 (Desktop Music Player)")
+                    .query(&[("q", q)])
+                    .send()
+                    .await
+                {
+                    if res.status().is_success() {
+                        if let Ok(Value::Array(items)) = res.json::<Value>().await {
+                            for item in items {
+                                let has_synced = item
+                                    .get("syncedLyrics")
+                                    .and_then(|s| s.as_str())
+                                    .map(has_lrc_timestamps)
+                                    .unwrap_or(false);
+                                let has_plain = item
+                                    .get("plainLyrics")
+                                    .and_then(|s| s.as_str())
+                                    .map(|s| !s.trim().is_empty())
+                                    .unwrap_or(false);
+                                if !has_synced && !has_plain {
+                                    continue;
                                 }
-                            } else if lrclib_best_plain.as_ref().map(|b| sc > b.0).unwrap_or(true) {
-                                lrclib_best_plain = Some((sc, item));
+                                let ct =
+                                    item.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
+                                let ca = item
+                                    .get("artistName")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let cd =
+                                    item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+                                if let Some(sc) = score_candidate_meta(
+                                    ct,
+                                    ca,
+                                    cd,
+                                    has_synced,
+                                    &q_title_toks,
+                                    &q_artist_toks,
+                                    ignore_artist,
+                                    safe_duration,
+                                ) {
+                                    if has_synced {
+                                        if best_synced
+                                            .as_ref()
+                                            .map(|b| sc > b.0)
+                                            .unwrap_or(true)
+                                        {
+                                            best_synced = Some((sc, item));
+                                        }
+                                    } else if best_plain
+                                        .as_ref()
+                                        .map(|b| sc > b.0)
+                                        .unwrap_or(true)
+                                    {
+                                        best_plain = Some((sc, item));
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                if best_synced
+                    .as_ref()
+                    .map(|b| b.0 >= 130.0)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
             }
-        }
-        if lrclib_best_synced.as_ref().map(|b| b.0 >= 130.0).unwrap_or(false) {
-            break;
-        }
+            (best_synced, best_plain)
+        })
+    };
+
+    let kugou_task = {
+        let client = client.clone();
+        let clean_title = clean_title.clone();
+        let primary_artist = primary_artist.clone();
+        let q_title_toks = q_title_toks.clone();
+        let q_artist_toks = q_artist_toks.clone();
+        tauri::async_runtime::spawn(async move {
+            if clean_title.is_empty() {
+                return None;
+            }
+            fetch_kugou_synced(
+                &client,
+                &clean_title,
+                &primary_artist,
+                &q_title_toks,
+                &q_artist_toks,
+                ignore_artist,
+                safe_duration,
+            )
+            .await
+        })
+    };
+
+    let netease_task = {
+        let client = client.clone();
+        let clean_title = clean_title.clone();
+        let primary_artist = primary_artist.clone();
+        let q_title_toks = q_title_toks.clone();
+        let q_artist_toks = q_artist_toks.clone();
+        tauri::async_runtime::spawn(async move {
+            if clean_title.is_empty() {
+                return None;
+            }
+            fetch_netease_synced(
+                &client,
+                &clean_title,
+                &primary_artist,
+                &q_title_toks,
+                &q_artist_toks,
+                ignore_artist,
+                safe_duration,
+            )
+            .await
+        })
+    };
+
+    // Preserve exact priority ordering while tasks execute concurrently
+    if let Ok(Some(exact)) = lrclib_exact_task.await {
+        ytm_task.abort();
+        lrclib_search_task.abort();
+        kugou_task.abort();
+        netease_task.abort();
+        return Ok(exact);
     }
 
-    if let Some((_, v)) = lrclib_best_synced {
+    let (ytm_synced, ytm_plain_backup) = ytm_task.await.unwrap_or((None, None));
+    if ytm_synced.is_some() {
+        lrclib_search_task.abort();
+        kugou_task.abort();
+        netease_task.abort();
         return Ok(LyricsResult {
-            synced_lyrics: v.get("syncedLyrics").and_then(|s| s.as_str()).map(|s| s.to_string()),
-            plain_lyrics: v.get("plainLyrics").and_then(|s| s.as_str()).map(|s| s.to_string()),
-            track_name: v.get("trackName").and_then(|s| s.as_str()).map(|s| s.to_string()),
-            artist_name: v.get("artistName").and_then(|s| s.as_str()).map(|s| s.to_string()),
+            synced_lyrics: ytm_synced,
+            plain_lyrics: None,
+            track_name: Some(title),
+            artist_name: Some(artist),
+            source: "YT Music Synced".to_string(),
+        });
+    }
+
+    let (lrclib_best_synced, lrclib_best_plain) =
+        lrclib_search_task.await.unwrap_or((None, None));
+    if let Some((_, v)) = lrclib_best_synced {
+        kugou_task.abort();
+        netease_task.abort();
+        return Ok(LyricsResult {
+            synced_lyrics: v
+                .get("syncedLyrics")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            plain_lyrics: v
+                .get("plainLyrics")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            track_name: v
+                .get("trackName")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            artist_name: v
+                .get("artistName")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
             source: "LRCLIB".to_string(),
         });
     }
 
-    // 4. KuGou Verified Synced LRC
-    if !clean_title.is_empty() {
-        if let Some((lrc, song, singer)) = fetch_kugou_synced(
-            &client,
-            &clean_title,
-            &primary_artist,
-            &q_title_toks,
-            &q_artist_toks,
-            ignore_artist,
-            duration,
-        )
-        .await
-        {
-            return Ok(LyricsResult {
-                synced_lyrics: Some(lrc),
-                plain_lyrics: None,
-                track_name: Some(song),
-                artist_name: Some(singer),
-                source: "KuGou Synced".to_string(),
-            });
-        }
+    if let Ok(Some((lrc, song, singer))) = kugou_task.await {
+        netease_task.abort();
+        return Ok(LyricsResult {
+            synced_lyrics: Some(lrc),
+            plain_lyrics: None,
+            track_name: Some(song),
+            artist_name: Some(singer),
+            source: "KuGou Synced".to_string(),
+        });
     }
 
-    // 5. NetEase Cloud Verified Synced LRC
-    if !clean_title.is_empty() {
-        if let Some((lrc, song, singer)) = fetch_netease_synced(
-            &client,
-            &clean_title,
-            &primary_artist,
-            &q_title_toks,
-            &q_artist_toks,
-            ignore_artist,
-            duration,
-        )
-        .await
-        {
-            return Ok(LyricsResult {
-                synced_lyrics: Some(lrc),
-                plain_lyrics: None,
-                track_name: Some(song),
-                artist_name: Some(singer),
-                source: "NetEase Synced".to_string(),
-            });
-        }
+    if let Ok(Some((lrc, song, singer))) = netease_task.await {
+        return Ok(LyricsResult {
+            synced_lyrics: Some(lrc),
+            plain_lyrics: None,
+            track_name: Some(song),
+            artist_name: Some(singer),
+            source: "NetEase Synced".to_string(),
+        });
     }
 
-    // 6. Plain Fallbacks (Prefer YT Music Official exact-track lyrics first!)
+    // Plain fallbacks (Prefer YT Music Official exact-track lyrics first!)
     if let Some(ytm_text) = ytm_plain_backup {
         return Ok(LyricsResult {
             synced_lyrics: None,
@@ -1762,9 +1889,18 @@ async fn fetch_lyrics(
     if let Some((_, v)) = lrclib_best_plain {
         return Ok(LyricsResult {
             synced_lyrics: None,
-            plain_lyrics: v.get("plainLyrics").and_then(|s| s.as_str()).map(|s| s.to_string()),
-            track_name: v.get("trackName").and_then(|s| s.as_str()).map(|s| s.to_string()),
-            artist_name: v.get("artistName").and_then(|s| s.as_str()).map(|s| s.to_string()),
+            plain_lyrics: v
+                .get("plainLyrics")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            track_name: v
+                .get("trackName")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            artist_name: v
+                .get("artistName")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
             source: "LRCLIB Plain".to_string(),
         });
     }
@@ -1929,14 +2065,35 @@ async fn search_lyrics_candidates(query: String) -> Result<Vec<LyricCandidate>, 
     Ok(out)
 }
 
+fn is_blocked_image_host(host: &str) -> bool {
+    let low = host.trim().trim_matches(|c| c == '[' || c == ']').to_lowercase();
+    if low == "localhost" || low.ends_with(".localhost") || low == "0.0.0.0" {
+        return true;
+    }
+    if let Ok(ip) = low.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+        };
+    }
+    false
+}
+
 #[tauri::command]
 async fn fetch_image_data_url(url: String) -> Result<String, String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Invalid image URL".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Unsupported image URL scheme".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if host.is_empty() || is_blocked_image_host(host) {
+        return Err("Blocked image host".to_string());
     }
     let client = shared_http_client();
     let res = client
-        .get(&url)
+        .get(parsed)
         .header("User-Agent", "Mozilla/5.0")
         .send()
         .await
@@ -1946,12 +2103,26 @@ async fn fetch_image_data_url(url: String) -> Result<String, String> {
         return Err(format!("Image HTTP {}", res.status()));
     }
 
-    let content_type = res
+    let raw_ct = res
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/jpeg")
+        .unwrap_or("")
+        .trim()
         .to_string();
+    let ct_mime = raw_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let content_type = if ct_mime.starts_with("image/") {
+        ct_mime
+    } else if ct_mime.is_empty() {
+        "image/jpeg".to_string()
+    } else {
+        return Err(format!("Non-image response ({})", ct_mime));
+    };
 
     if res.content_length().unwrap_or(0) > 6_000_000 {
         return Err("Image too large".to_string());
@@ -1960,6 +2131,9 @@ async fn fetch_image_data_url(url: String) -> Result<String, String> {
         .bytes()
         .await
         .map_err(|e| format!("Image read failed: {}", e))?;
+    if bytes.is_empty() {
+        return Err("Empty image response".to_string());
+    }
     if bytes.len() > 6_000_000 {
         return Err("Image too large".to_string());
     }
@@ -2104,8 +2278,68 @@ fn pill_control(app: AppHandle, action: String) {
 }
 
 struct YtEngineState(Mutex<bool>);
+struct YtEnginePort(u16);
 
-const YT_ENGINE_HTML: &str = r##"<!doctype html>
+const MAX_YT_CONNS: usize = 16;
+const MAX_YT_HEADER_BYTES: usize = 16_384;
+const MAX_YT_BODY_BYTES: usize = 65_536;
+
+static ACTIVE_YT_CONNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static YT_ENGINE_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+struct YtConnGuard;
+impl Drop for YtConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_YT_CONNS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn yt_engine_token() -> &'static str {
+    YT_ENGINE_TOKEN
+        .get_or_init(|| {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut h1 = RandomState::new().build_hasher();
+            h1.write_u128(now);
+            h1.write_u32(std::process::id());
+            let mut h2 = RandomState::new().build_hasher();
+            h2.write_u64(h1.finish());
+            h2.write_u128(now.rotate_left(23));
+            format!("{:016x}{:016x}", h1.finish(), h2.finish())
+        })
+        .as_str()
+}
+
+fn constant_time_eq_bytes(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn yt_query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = target.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+const YT_ENGINE_HTML_TEMPLATE: &str = r##"<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
@@ -2123,7 +2357,7 @@ const YT_ENGINE_HTML: &str = r##"<!doctype html>
 
     function sendEvent(msg) {
       try {
-        fetch("/event", {
+        fetch("/event?t=__WAV_YT_TOKEN__", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(msg)
@@ -2214,57 +2448,106 @@ const YT_ENGINE_HTML: &str = r##"<!doctype html>
 
     var tag = document.createElement("script");
     tag.src = "https://www.youtube.com/iframe_api";
+    tag.onerror = function () {
+      sendEvent({ type: "api_error" });
+    };
     document.head.appendChild(tag);
   </script>
 </body>
 </html>"##;
 
 fn start_yt_engine_server(app: AppHandle) -> u16 {
+    let token = yt_engine_token().to_string();
+    let html_body = YT_ENGINE_HTML_TEMPLATE.replace("__WAV_YT_TOKEN__", &token);
+
     let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
-        Err(_) => return 0,
+        Err(e) => {
+            eprintln!("[Wav] YT engine server bind failed: {}", e);
+            return 0;
+        }
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
 
     std::thread::spawn(move || {
         use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
         for stream in listener.incoming().flatten() {
+            if ACTIVE_YT_CONNS.fetch_add(1, Ordering::Relaxed) >= MAX_YT_CONNS {
+                ACTIVE_YT_CONNS.fetch_sub(1, Ordering::Relaxed);
+                drop(stream);
+                continue;
+            }
             let app_clone = app.clone();
+            let html_clone = html_body.clone();
+            let token_clone = token.clone();
             std::thread::spawn(move || {
+                let _guard = YtConnGuard;
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
                 let _ = stream.set_nodelay(true);
                 let mut raw = Vec::with_capacity(4096);
                 let mut buf = [0u8; 4096];
 
                 loop {
-                    let mut header_end: Option<usize> = None;
-                    let mut content_len: usize = 0;
-                    let mut wants_close = false;
+                    let mut header_end: Option<usize>;
+                    let mut content_len: usize;
+                    let mut wants_close: bool;
+                    let mut is_http10 = false;
+                    let mut saw_keep_alive: bool;
 
                     loop {
                         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
+                            let he = match pos.checked_add(4) {
+                                Some(x) => x,
+                                None => return,
+                            };
+                            header_end = Some(he);
                             let hdr = String::from_utf8_lossy(&raw[..pos]);
-                            for line in hdr.lines() {
+                            let first_line = hdr.lines().next().unwrap_or("");
+                            if first_line.ends_with("HTTP/1.0") {
+                                is_http10 = true;
+                            }
+                            content_len = 0;
+                            wants_close = false;
+                            saw_keep_alive = false;
+                            for line in hdr.lines().skip(1) {
                                 if let Some((k, v)) = line.split_once(':') {
                                     let kt = k.trim();
                                     let vt = v.trim();
                                     if kt.eq_ignore_ascii_case("content-length") {
-                                        content_len = vt.parse().unwrap_or(0);
-                                    } else if kt.eq_ignore_ascii_case("connection")
-                                        && vt.eq_ignore_ascii_case("close")
-                                    {
-                                        wants_close = true;
+                                        content_len = match vt.parse::<usize>() {
+                                            Ok(n) if n <= MAX_YT_BODY_BYTES => n,
+                                            _ => {
+                                                let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n");
+                                                return;
+                                            }
+                                        };
+                                    } else if kt.eq_ignore_ascii_case("connection") {
+                                        if vt.eq_ignore_ascii_case("close") {
+                                            wants_close = true;
+                                        } else if vt.eq_ignore_ascii_case("keep-alive") {
+                                            saw_keep_alive = true;
+                                        }
                                     }
                                 }
                             }
-                            if raw.len() >= pos + 4 + content_len {
+                            let total_needed = match he.checked_add(content_len) {
+                                Some(n) => n,
+                                None => return,
+                            };
+                            if raw.len() >= total_needed {
                                 break;
                             }
+                        } else if raw.len() > MAX_YT_HEADER_BYTES {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
                         }
 
-                        if raw.len() > 65536 {
+                        if raw.len() > MAX_YT_HEADER_BYTES + MAX_YT_BODY_BYTES {
                             return;
                         }
 
@@ -2279,11 +2562,29 @@ fn start_yt_engine_server(app: AppHandle) -> u16 {
                         Some(x) => x,
                         None => return,
                     };
+                    let total_needed = match he.checked_add(content_len) {
+                        Some(n) if n <= raw.len() => n,
+                        _ => return,
+                    };
                     let req_head = String::from_utf8_lossy(&raw[..he]).into_owned();
-                    let body = raw[he..he + content_len].to_vec();
-                    raw.drain(..he + content_len);
+                    let body = raw[he..total_needed].to_vec();
+                    raw.drain(..total_needed);
 
-                    if req_head.starts_with("POST /event") {
+                    let first_line = req_head.lines().next().unwrap_or("");
+                    let mut req_parts = first_line.split_whitespace();
+                    let method = req_parts.next().unwrap_or("");
+                    let target = req_parts.next().unwrap_or("/");
+                    let path_only = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+                    let close_after = wants_close || (is_http10 && !saw_keep_alive);
+
+                    if method == "POST" && path_only == "/event" {
+                        let tok = yt_query_param(target, "t").unwrap_or("");
+                        if !constant_time_eq_bytes(tok, &token_clone) {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
+                        }
                         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                             if val.get("type").and_then(|t| t.as_str()) == Some("ready") {
                                 if let Some(st) = app_clone.try_state::<YtEngineState>() {
@@ -2291,10 +2592,16 @@ fn start_yt_engine_server(app: AppHandle) -> u16 {
                                         *g = true;
                                     }
                                 }
+                            } else if val.get("type").and_then(|t| t.as_str()) == Some("api_error") {
+                                if let Some(st) = app_clone.try_state::<YtEngineState>() {
+                                    if let Ok(mut g) = st.0.lock() {
+                                        *g = false;
+                                    }
+                                }
                             }
                             let _ = app_clone.emit("dhwave-yt-event", val);
                         }
-                        let resp = if wants_close {
+                        let resp = if close_after {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                         } else {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15\r\n\r\n{}"
@@ -2302,17 +2609,22 @@ fn start_yt_engine_server(app: AppHandle) -> u16 {
                         if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
                             return;
                         }
-                        if wants_close {
+                        if close_after {
                             return;
                         }
-                    } else {
+                    } else if method == "GET" && path_only == "/" {
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
-                            YT_ENGINE_HTML.len(),
-                            YT_ENGINE_HTML
+                            html_clone.len(),
+                            html_clone
                         );
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
+                        return;
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                         return;
                     }
                 }
@@ -2326,6 +2638,18 @@ fn start_yt_engine_server(app: AppHandle) -> u16 {
 #[tauri::command]
 fn is_yt_engine_ready(st: State<YtEngineState>) -> bool {
     st.0.lock().map(|g| *g).unwrap_or(false)
+}
+
+#[tauri::command]
+fn reload_yt_engine(app: AppHandle, st: State<YtEngineState>, port_st: State<YtEnginePort>) {
+    if let Ok(mut g) = st.0.lock() {
+        *g = false;
+    }
+    if port_st.0 > 0 {
+        if let Some(win) = app.get_webview_window("yt-engine") {
+            let _ = win.eval("window.location.reload();");
+        }
+    }
 }
 
 #[tauri::command]
@@ -2351,7 +2675,7 @@ fn yt_command(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let media_port = library_offline::start_media_server();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(library_offline::MediaServerPort(media_port))
         .manage(SharedPillState(Mutex::new(None)))
@@ -2361,6 +2685,7 @@ pub fn run() {
             let _ = native_features::init_system_tray(app);
             native_features::init_media_controls(app);
             let port = start_yt_engine_server(app.handle().clone());
+            app.manage(YtEnginePort(port));
             if port > 0 {
                 if let Ok(url) = tauri::Url::parse(&format!("http://localhost:{}/", port)) {
                     let _ = WebviewWindowBuilder::new(
@@ -2379,13 +2704,23 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
-                    let app = window.app_handle();
-                    if let Some(w) = app.get_webview_window("yt-engine") {
-                        let _ = w.destroy();
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    #[cfg(target_os = "macos")]
+                    {
+                        api.prevent_close();
+                        let _ = window.hide();
                     }
-                    if let Some(w) = app.get_webview_window("pill") {
-                        let _ = w.destroy();
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = api;
+                        let app = window.app_handle();
+                        if let Some(w) = app.get_webview_window("yt-engine") {
+                            let _ = w.destroy();
+                        }
+                        if let Some(w) = app.get_webview_window("pill") {
+                            let _ = w.destroy();
+                        }
+                        app.exit(0);
                     }
                 }
             }
@@ -2409,6 +2744,7 @@ pub fn run() {
             get_pill_state,
             pill_control,
             is_yt_engine_ready,
+            reload_yt_engine,
             yt_command,
             native_features::update_os_media,
             native_features::update_discord_rpc,
@@ -2418,6 +2754,7 @@ pub fn run() {
             library_offline::pick_music_folder,
             library_offline::get_default_music_dir,
             library_offline::scan_local_music_folder,
+            library_offline::resolve_local_paths,
             library_offline::check_ytdlp_status,
             library_offline::list_offline_tracks,
             library_offline::cache_track_offline,
@@ -2426,6 +2763,52 @@ pub fn run() {
             jam_relay::jam_poll,
             library_offline::inspect_audio_files
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Wav");
+        .build(tauri::generate_context!())
+        .expect("error while building Wav");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(w) = app_handle.get_webview_window("yt-engine") {
+                let _ = w.destroy();
+            }
+            if let Some(w) = app_handle.get_webview_window("pill") {
+                let _ = w.destroy();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_html_entities() {
+        assert_eq!(
+            decode_html_entities("Don&#8217;t &amp; Won&#x2019;t &lt;3"),
+            "Don\u{2019}t & Won\u{2019}t <3"
+        );
+    }
+
+    #[test]
+    fn test_extract_query_param() {
+        assert_eq!(
+            extract_query_param("https://music.youtube.com/playlist?mylist=BAD&list=PL123&x=1", "list"),
+            Some("PL123".to_string())
+        );
+        assert_eq!(
+            extract_query_param("https://music.youtube.com/watch?playlist=NOPE", "list"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_blocked_image_hosts() {
+        assert!(is_blocked_image_host("127.0.0.1"));
+        assert!(is_blocked_image_host("localhost"));
+        assert!(is_blocked_image_host("192.168.1.1"));
+        assert!(is_blocked_image_host("10.0.0.5"));
+        assert!(!is_blocked_image_host("i.ytimg.com"));
+        assert!(!is_blocked_image_host("lh3.googleusercontent.com"));
+    }
 }

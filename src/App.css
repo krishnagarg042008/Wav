@@ -150,10 +150,24 @@ html.pill-mode #root {
   animation: dh-swirl-b 31s ease-in-out infinite;
 }
 
+@keyframes wav-vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.wav-vinyl-disc {
+  animation: wav-vinyl-spin 11s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dh-art-swirl-a,
   .dh-art-swirl-b,
-  .dh-wave-bar {
+  .dh-wave-bar,
+  .wav-vinyl-disc {
     animation: none !important;
   }
 }

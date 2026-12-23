@@ -76,12 +76,16 @@ export function getActiveLyricIndex(
   if (!isSynced || lines.length === 0) return -1;
   // Slight 0.15s anticipation feels tighter and more musical
   const t = currentTime + 0.15;
+  let lo = 0;
+  let hi = lines.length - 1;
   let active = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].time <= t) {
-      active = i;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid].time <= t) {
+      active = mid;
+      lo = mid + 1;
     } else {
-      break;
+      hi = mid - 1;
     }
   }
   return active;

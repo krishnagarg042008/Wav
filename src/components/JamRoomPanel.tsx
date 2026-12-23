@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -63,12 +63,20 @@ export function JamRoomPanel({
   const [joinInput, setJoinInput] = useState("");
   const [chatInput, setChatInput] = useState("");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const handleCopy = () => {
     if (!roomCode) return;
-    navigator.clipboard.writeText(roomCode);
+    navigator.clipboard.writeText(roomCode).catch(() => {});
     setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
   };
 
   return (

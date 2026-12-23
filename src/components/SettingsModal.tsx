@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckCircle2,
   Download,
@@ -18,6 +19,7 @@ export interface UpdateInfo {
   has_update: boolean;
   release_notes: string;
   download_url?: string | null;
+  sha256?: string | null;
   release_page_url: string;
 }
 
@@ -58,6 +60,10 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
     const unlisten = listen<{ status: string; percent: number }>(
       "wav-update-progress",
       (e) => {
@@ -65,9 +71,10 @@ export function SettingsModal({
       }
     );
     return () => {
+      window.removeEventListener("keydown", onKey);
       unlisten.then((fn) => fn()).catch(() => {});
     };
-  }, [open]);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -95,6 +102,7 @@ export function SettingsModal({
     try {
       const res = await invoke<string>("install_app_update", {
         downloadUrl: updateInfo.download_url,
+        expectedSha256: updateInfo.sha256 ?? null,
       });
       onToast(res);
     } catch (e) {
@@ -135,7 +143,7 @@ export function SettingsModal({
                 </span>
               </div>
               <span className="text-[11px] text-white/45">
-                v{updateInfo?.current_version || "1.1.0"}
+                v{updateInfo?.current_version || "1.1.2"}
               </span>
             </div>
 
@@ -147,20 +155,28 @@ export function SettingsModal({
                 {progressText && (
                   <p className="text-[11px] text-white/65">{progressText}</p>
                 )}
-                <button
-                  onClick={handleInstall}
-                  disabled={installing || !updateInfo.download_url}
-                  className="px-4 py-2 rounded-xl bg-white text-black text-xs font-semibold inline-flex items-center gap-2 hover:bg-white/90 disabled:opacity-50 transition"
-                >
-                  {installing ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {installing ? "Updating..." : "Download & Relaunch"}
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={handleInstall}
+                    disabled={installing || !updateInfo.download_url}
+                    className="px-4 py-2 rounded-xl bg-white text-black text-xs font-semibold inline-flex items-center gap-2 hover:bg-white/90 disabled:opacity-50 transition"
+                  >
+                    {installing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {installing ? "Updating..." : "Download & Relaunch"}
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => openUrl(updateInfo.release_page_url).catch(() => {})}
+                    className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white/85 transition"
+                  >
+                    Release Page
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="flex items-center justify-between gap-3">

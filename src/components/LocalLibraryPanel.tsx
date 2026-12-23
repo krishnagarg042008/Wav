@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
@@ -15,6 +15,7 @@ import {
   Trash2,
   WifiOff,
 } from "lucide-react";
+import { CoverImage } from "./CoverImage";
 
 export interface ScannedLocalTrack {
   path: string;
@@ -72,7 +73,11 @@ export function LocalLibraryPanel({
   const [folders, setFolders] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(FOLDER_STORAGE_KEY);
-      return raw ? JSON.parse(raw) : [];
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
     } catch {
       return [];
     }
@@ -82,10 +87,20 @@ export function LocalLibraryPanel({
   const [filter, setFilter] = useState("");
   const [ytdlp, setYtdlp] = useState<YtdlpStatus | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const scanReqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const scanAllFolders = async (folderList: string[]) => {
+    const reqId = ++scanReqRef.current;
     if (folderList.length === 0) {
       setTracks([]);
+      setScanning(false);
       return;
     }
     setScanning(true);
@@ -93,10 +108,12 @@ export function LocalLibraryPanel({
       const all: ScannedLocalTrack[] = [];
       const seen = new Set<string>();
       for (const f of folderList) {
+        if (scanReqRef.current !== reqId) return;
         try {
           const found = await invoke<ScannedLocalTrack[]>("scan_local_music_folder", {
             folder: f,
           });
+          if (scanReqRef.current !== reqId) return;
           for (const t of found) {
             if (!seen.has(t.path)) {
               seen.add(t.path);
@@ -107,9 +124,9 @@ export function LocalLibraryPanel({
           // Skip missing folder
         }
       }
-      setTracks(all);
+      if (scanReqRef.current === reqId) setTracks(all);
     } finally {
-      setScanning(false);
+      if (scanReqRef.current === reqId) setScanning(false);
     }
   };
 
@@ -156,24 +173,26 @@ export function LocalLibraryPanel({
     scanAllFolders(next);
   };
 
-  const filteredLocal = tracks.filter((t) => {
+  const filteredLocal = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      t.title.toLowerCase().includes(q) ||
-      t.artist.toLowerCase().includes(q) ||
-      t.album.toLowerCase().includes(q)
+    if (!q) return tracks;
+    return tracks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.artist.toLowerCase().includes(q) ||
+        t.album.toLowerCase().includes(q)
     );
-  });
+  }, [tracks, filter]);
 
-  const filteredOffline = offlineTracks.filter((t) => {
+  const filteredOffline = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      t.title.toLowerCase().includes(q) ||
-      t.artist.toLowerCase().includes(q)
+    if (!q) return offlineTracks;
+    return offlineTracks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.artist.toLowerCase().includes(q)
     );
-  });
+  }, [offlineTracks, filter]);
 
   const isMac = navigator.userAgent.toLowerCase().includes("mac");
   const installCmd = isMac ? "brew install yt-dlp" : "winget install yt-dlp.yt-dlp";
@@ -376,10 +395,11 @@ export function LocalLibraryPanel({
             {!ytdlp?.installed && (
               <button
                 onClick={() => {
-                  navigator.clipboard.writeText(installCmd);
+                  navigator.clipboard.writeText(installCmd).catch(() => {});
                   setCopiedCmd(true);
                   onToast(`Copied: ${installCmd}`);
-                  setTimeout(() => setCopiedCmd(false), 2000);
+                  if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+                  copyTimerRef.current = window.setTimeout(() => setCopiedCmd(false), 2000);
                 }}
                 className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white flex items-center gap-1.5 transition"
               >
@@ -407,7 +427,13 @@ export function LocalLibraryPanel({
                 >
                   <div className="w-10 h-10 rounded-lg overflow-hidden bg-white/10 shrink-0 relative">
                     {t.thumbnail ? (
-                      <img src={t.thumbnail} alt={t.title} className="w-full h-full object-cover" />
+                      <CoverImage
+                        src={t.thumbnail}
+                        ytId={t.yt_id}
+                        alt={t.title}
+                        className="w-full h-full object-cover"
+                        iconClassName="w-4 h-4 text-white/40"
+                      />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center">
                         <WifiOff className="w-4 h-4 text-white/40" />

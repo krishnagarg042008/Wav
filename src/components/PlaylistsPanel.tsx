@@ -74,10 +74,12 @@ export function PlaylistsPanel({
   const [importProgress, setImportProgress] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const importCancelRef = useRef(false);
+  const importReqIdRef = useRef(0);
 
   useEffect(() => {
     return () => {
       importCancelRef.current = true;
+      importReqIdRef.current += 1;
     };
   }, []);
 
@@ -105,6 +107,7 @@ export function PlaylistsPanel({
     if (!url) return;
 
     importCancelRef.current = false;
+    const reqId = ++importReqIdRef.current;
     setImporting(true);
     setImportError(null);
     setImportProgress("Reading playlist metadata...");
@@ -114,7 +117,7 @@ export function PlaylistsPanel({
         url,
       });
 
-      if (importCancelRef.current) return;
+      if (importCancelRef.current || importReqIdRef.current !== reqId) return;
       const seenYt = new Set<string>();
       const finalTracks: PlaylistTrack[] = [];
       for (const r of resp.resolved) {
@@ -130,7 +133,7 @@ export function PlaylistsPanel({
         let done = 0;
 
         for (let i = 0; i < total; i += 4) {
-          if (importCancelRef.current) return;
+          if (importCancelRef.current || importReqIdRef.current !== reqId) return;
           const batch = resp.pending.slice(i, i + 4);
           const matched = await Promise.all(
             batch.map((seed) =>
@@ -141,7 +144,7 @@ export function PlaylistsPanel({
             )
           );
 
-          if (importCancelRef.current) return;
+          if (importCancelRef.current || importReqIdRef.current !== reqId) return;
           for (const m of matched) {
             if (m && m.id && !seenYt.has(m.id)) {
               seenYt.add(m.id);
@@ -155,6 +158,7 @@ export function PlaylistsPanel({
         }
       }
 
+      if (importCancelRef.current || importReqIdRef.current !== reqId) return;
       if (finalTracks.length === 0) {
         setImportError("Playlist ke tracks match nahi ho paaye.");
       } else {
@@ -163,10 +167,14 @@ export function PlaylistsPanel({
         setShowImport(false);
       }
     } catch (err) {
-      setImportError(String(err));
+      if (!importCancelRef.current && importReqIdRef.current === reqId) {
+        setImportError(String(err));
+      }
     } finally {
-      setImporting(false);
-      setImportProgress(null);
+      if (importReqIdRef.current === reqId) {
+        setImporting(false);
+        setImportProgress(null);
+      }
     }
   };
 
@@ -389,6 +397,7 @@ export function PlaylistsPanel({
               type="button"
               onClick={() => {
                 importCancelRef.current = true;
+                importReqIdRef.current += 1;
                 setImporting(false);
                 setImportProgress(null);
                 setShowImport(false);

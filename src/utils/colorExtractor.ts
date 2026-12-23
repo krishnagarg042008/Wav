@@ -78,7 +78,11 @@ export async function extractPaletteFromImage(
 ): Promise<ExtractedPalette> {
   if (!imageSrc) return DEFAULT_PALETTE;
   const cached = paletteCache.get(imageSrc);
-  if (cached) return cached;
+  if (cached) {
+    paletteCache.delete(imageSrc);
+    paletteCache.set(imageSrc, cached);
+    return cached;
+  }
 
   return new Promise((resolve) => {
     let settled = false;

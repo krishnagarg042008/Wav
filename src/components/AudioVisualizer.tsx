@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { audioEngine } from "../utils/audioEngine";
+import { CoverImage } from "./CoverImage";
 
 const DEFAULT_SECONDARY: [number, number, number] = [255, 255, 255];
 
@@ -34,21 +35,37 @@ export function AudioVisualizer({
 
     let raf = 0;
     let active = true;
+    const canvasEl = canvasRef.current;
+    let cachedWidth = canvasEl?.clientWidth || 0;
+    const ro =
+      canvasEl && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver((entries) => {
+            const w = entries[0]?.contentRect.width ?? canvasEl.clientWidth;
+            cachedWidth = w;
+          })
+        : null;
+    if (ro && canvasEl) ro.observe(canvasEl);
+
+    let cachedGrad: CanvasGradient | null = null;
+    let cachedCtx: CanvasRenderingContext2D | null = null;
 
     const render = () => {
       if (!active || document.hidden) return;
       const canvas = canvasRef.current;
       let maxDelta = 0;
 
-      if (canvas && canvas.clientWidth > 0) {
+      const w = cachedWidth || canvas?.clientWidth || 0;
+      if (canvas && w > 0) {
+        cachedWidth = w;
         const ctx = canvas.getContext("2d");
         if (ctx) {
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          const w = canvas.clientWidth;
           const h = height;
-          if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-            canvas.width = Math.round(w * dpr);
-            canvas.height = Math.round(h * dpr);
+          const pw = Math.round(w * dpr);
+          const ph = Math.round(h * dpr);
+          if (canvas.width !== pw || canvas.height !== ph) {
+            canvas.width = pw;
+            canvas.height = ph;
           }
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, w, h);
@@ -66,11 +83,15 @@ export function AudioVisualizer({
           const gap = 3;
           const barW = Math.max(2, (w - gap * (bars - 1)) / bars);
 
-          const grad = ctx.createLinearGradient(0, h, 0, 0);
-          grad.addColorStop(0, `rgba(${ar}, ${ag}, ${ab}, 0.55)`);
-          grad.addColorStop(0.6, `rgba(${ar}, ${ag}, ${ab}, 0.92)`);
-          grad.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0.95)`);
-          ctx.fillStyle = grad;
+          if (!cachedGrad || cachedCtx !== ctx) {
+            const grad = ctx.createLinearGradient(0, h, 0, 0);
+            grad.addColorStop(0, `rgba(${ar}, ${ag}, ${ab}, 0.55)`);
+            grad.addColorStop(0.6, `rgba(${ar}, ${ag}, ${ab}, 0.92)`);
+            grad.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0.95)`);
+            cachedGrad = grad;
+            cachedCtx = ctx;
+          }
+          ctx.fillStyle = cachedGrad;
 
           for (let i = 0; i < bars; i++) {
             let target = 0.06;
@@ -120,6 +141,7 @@ export function AudioVisualizer({
     return () => {
       active = false;
       cancelAnimationFrame(raf);
+      ro?.disconnect();
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [isPlaying, ar, ag, ab, sr, sg, sb, height, bars]);
@@ -135,6 +157,7 @@ export function AudioVisualizer({
 
 interface VinylDiscProps {
   coverUrl?: string;
+  ytId?: string;
   isPlaying: boolean;
   size?: number;
   accent?: [number, number, number];
@@ -142,6 +165,7 @@ interface VinylDiscProps {
 
 export function VinylDisc({
   coverUrl,
+  ytId,
   isPlaying,
   size = 290,
   accent = [120, 180, 255],
@@ -162,14 +186,13 @@ export function VinylDisc({
       />
 
       <div
-        className="relative rounded-full shadow-[0_24px_65px_rgba(0,0,0,0.75)] flex items-center justify-center"
+        className="wav-vinyl-disc relative rounded-full shadow-[0_24px_65px_rgba(0,0,0,0.75)] flex items-center justify-center"
         style={{
           width: size,
           height: size,
           background:
             "repeating-radial-gradient(circle at center, #0e0e11 0px, #0e0e11 2px, #17171c 3px, #0b0b0e 4px)",
           border: "1px solid rgba(255,255,255,0.12)",
-          animation: "wav-vinyl-spin 11s linear infinite",
           animationPlayState: isPlaying ? "running" : "paused",
         }}
       >
@@ -185,12 +208,13 @@ export function VinylDisc({
           className="relative rounded-full overflow-hidden border-2 border-white/15 shadow-inner flex items-center justify-center bg-zinc-900"
           style={{ width: size * 0.42, height: size * 0.42 }}
         >
-          {coverUrl ? (
-            <img
+          {coverUrl || ytId ? (
+            <CoverImage
               src={coverUrl}
+              ytId={ytId}
               alt="Vinyl Label"
-              referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
+              iconClassName="h-8 w-8 text-white/35"
             />
           ) : (
             <div className="w-full h-full bg-gradient-to-br from-white/20 to-black" />
@@ -211,13 +235,6 @@ export function VinylDisc({
         <div className="w-1 h-28 bg-gradient-to-b from-zinc-300 via-zinc-400 to-zinc-600 rounded-full mx-auto -mt-2 shadow-md" />
         <div className="w-3.5 h-6 bg-zinc-200 rounded-sm mx-auto -mt-1 rotate-12 shadow-lg border border-black/30" />
       </div>
-
-      <style>{`
-        @keyframes wav-vinyl-spin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
-        }
-      `}</style>
     </div>
   );
 }

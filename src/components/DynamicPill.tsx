@@ -10,6 +10,7 @@ import {
   SkipForward,
   X,
 } from "lucide-react";
+import { CoverImage } from "./CoverImage";
 
 interface PillState {
   title: string;
@@ -34,22 +35,21 @@ const EMPTY_STATE: PillState = {
 export function DynamicPill() {
   const [state, setState] = useState<PillState>(EMPTY_STATE);
   const [expanded, setExpanded] = useState(false);
-  const [imgError, setImgError] = useState(false);
   const collapseTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    setImgError(false);
-  }, [state.thumbnail]);
+  const gotLiveEventRef = useRef(false);
 
   useEffect(() => {
     invoke<PillState | null>("get_pill_state")
       .then((initial) => {
-        if (initial) setState(initial);
+        if (initial && !gotLiveEventRef.current) setState(initial);
       })
       .catch(() => {});
 
     const unlistenPromise = listen<PillState>("dhwave-state", (event) => {
-      if (event.payload) setState(event.payload);
+      if (event.payload) {
+        gotLiveEventRef.current = true;
+        setState(event.payload);
+      }
     });
 
     return () => {
@@ -81,7 +81,6 @@ export function DynamicPill() {
   };
 
   const [r, g, b] = state.accent || [56, 130, 210];
-  const showArt = Boolean(state.thumbnail && !imgError);
 
   return (
     <div
@@ -105,13 +104,12 @@ export function DynamicPill() {
               onClick={() => sendControl("focus")}
               className="h-6 w-6 shrink-0 overflow-hidden rounded-full bg-white/15 ring-1 ring-white/25"
             >
-              {showArt ? (
-                <img
-                  src={state.thumbnail!}
+              {state.thumbnail ? (
+                <CoverImage
+                  src={state.thumbnail}
                   alt=""
-                  referrerPolicy="no-referrer"
-                  onError={() => setImgError(true)}
                   className="h-full w-full object-cover"
+                  iconClassName="h-3.5 w-3.5 text-white/60"
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center">
@@ -152,13 +150,12 @@ export function DynamicPill() {
                 title="Open Wav"
                 className="h-14 w-14 shrink-0 overflow-hidden rounded-2xl bg-white/15 shadow-lg ring-1 ring-white/25 transition hover:scale-105"
               >
-                {showArt ? (
-                  <img
-                    src={state.thumbnail!}
+                {state.thumbnail ? (
+                  <CoverImage
+                    src={state.thumbnail}
                     alt=""
-                    referrerPolicy="no-referrer"
-                    onError={() => setImgError(true)}
                     className="h-full w-full object-cover"
+                    iconClassName="h-6 w-6 text-white/50"
                   />
                 ) : (
                   <div className="flex h-full w-full items-center justify-center">

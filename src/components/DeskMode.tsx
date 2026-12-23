@@ -12,6 +12,7 @@ import {
 import { ParsedLyrics } from "../utils/lyricsParser";
 import { LyricsPanel } from "./LyricsPanel";
 import { AudioVisualizer, VinylDisc } from "./AudioVisualizer";
+import { CoverImage } from "./CoverImage";
 
 interface DeskModeProps {
   track: {
@@ -19,8 +20,10 @@ interface DeskModeProps {
     artist: string;
     album?: string;
     art?: string;
+    ytId?: string;
   } | null;
   isPlaying: boolean;
+  isBuffering?: boolean;
   currentTime: number;
   duration: number;
   lyrics: ParsedLyrics | null;
@@ -44,6 +47,7 @@ function formatTime(sec: number): string {
 export function DeskMode({
   track,
   isPlaying,
+  isBuffering = false,
   currentTime,
   duration,
   lyrics,
@@ -154,6 +158,7 @@ export function DeskMode({
           {vinylMode ? (
             <VinylDisc
               coverUrl={track?.art}
+              ytId={track?.ytId}
               isPlaying={isPlaying}
               size={290}
               accent={accent}
@@ -164,17 +169,12 @@ export function DeskMode({
                 isPlaying ? "scale-100" : "scale-[0.93]"
               }`}
             >
-              {track?.art ? (
-                <img
-                  src={track.art}
-                  alt={track.title}
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center">
-                  <Disc3 className="h-24 w-24 text-white/30" />
-                </div>
-              )}
+              <CoverImage
+                src={track?.art}
+                ytId={track?.ytId}
+                alt={track?.title}
+                iconClassName="h-24 w-24 text-white/30"
+              />
             </div>
           )}
 
@@ -243,6 +243,7 @@ export function DeskMode({
               loading={loadingLyrics}
               currentTime={currentTime}
               isPlaying={isPlaying}
+              isBuffering={isBuffering}
               onSeek={onSeek}
               onOpenPoster={onOpenPoster}
               large

@@ -34,6 +34,7 @@ fn sanitize_topic(topic: &str) -> String {
     topic
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
         .collect()
 }
 
@@ -41,6 +42,7 @@ fn sanitize_since(since: &str) -> String {
     let s: String = since
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
+        .take(32)
         .collect();
     if s.is_empty() {
         "10m".to_string()
@@ -54,6 +56,9 @@ pub async fn jam_publish(topic: String, payload: String) -> Result<(), String> {
     let safe_topic = sanitize_topic(&topic);
     if safe_topic.is_empty() {
         return Err("Invalid room code.".to_string());
+    }
+    if payload.len() > 16_384 {
+        return Err("Message payload too large.".to_string());
     }
 
     let client = jam_client()?;
@@ -104,10 +109,17 @@ pub async fn jam_poll(topic: String, since: String) -> Result<Vec<JamEnvelope>, 
         return Err(format!("Relay HTTP {}", code));
     }
 
-    let text = res
-        .text()
+    if res.content_length().unwrap_or(0) > 512_000 {
+        return Err("Relay response too large.".to_string());
+    }
+    let bytes = res
+        .bytes()
         .await
         .map_err(|e| format!("Relay read failed: {}", e))?;
+    if bytes.len() > 512_000 {
+        return Err("Relay response too large.".to_string());
+    }
+    let text = String::from_utf8_lossy(&bytes);
 
     let mut out = Vec::new();
     for line in text.lines() {
@@ -136,4 +148,16 @@ pub async fn jam_poll(topic: String, since: String) -> Result<Vec<JamEnvelope>, 
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_jam_sanitizers() {
+        assert_eq!(sanitize_topic("wav_jam/WAV-1234?!"), "wav_jamWAV-1234");
+        assert_eq!(sanitize_since(""), "10m");
+        assert_eq!(sanitize_since("../10m&x=1"), "10mx1");
+    }
 }
