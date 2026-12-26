@@ -14,8 +14,10 @@ export type AmbientKey = "rain" | "vinyl" | "cafe";
 
 class WavAudioEngine {
   private ctx: AudioContext | null = null;
-  private attachedEl: HTMLAudioElement | null = null;
-  private failedEl: HTMLAudioElement | null = null;
+  private attachedDecks: [HTMLAudioElement | null, HTMLAudioElement | null] = [null, null];
+  private failedDecks = new WeakSet<HTMLAudioElement>();
+  private deckGains: [GainNode | null, GainNode | null] = [null, null];
+  private mixerBus: GainNode | null = null;
   private eqNodes: BiquadFilterNode[] = [];
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
@@ -43,63 +45,120 @@ class WavAudioEngine {
     return this.ctx;
   }
 
+  private ensureDspChain(ctx: AudioContext) {
+    if (this.mixerBus) return;
+    this.mixerBus = ctx.createGain();
+    this.mixerBus.gain.value = 1;
+
+    this.eqNodes = EQ_BANDS.map((freq, idx) => {
+      const filter = ctx.createBiquadFilter();
+      filter.type =
+        idx === 0
+          ? "lowshelf"
+          : idx === EQ_BANDS.length - 1
+          ? "highshelf"
+          : "peaking";
+      filter.frequency.value = freq;
+      filter.Q.value = 1.25;
+      filter.gain.value = this.currentGains[idx] ?? 0;
+      return filter;
+    });
+
+    let chain: AudioNode = this.mixerBus;
+    for (const node of this.eqNodes) {
+      chain.connect(node);
+      chain = node;
+    }
+
+    this.dryGain = ctx.createGain();
+    this.wetGain = ctx.createGain();
+    this.convolver = ctx.createConvolver();
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 128;
+    this.analyser.smoothingTimeConstant = 0.78;
+    this.freqBuf = new Uint8Array(this.analyser.frequencyBinCount);
+
+    this.dryGain.gain.value = 1;
+    this.wetGain.gain.value = 0;
+
+    chain.connect(this.dryGain);
+    this.dryGain.connect(this.analyser);
+
+    chain.connect(this.convolver);
+    this.convolver.connect(this.wetGain);
+    this.wetGain.connect(this.analyser);
+
+    this.analyser.connect(ctx.destination);
+    this.setReverb(this.currentReverb, true);
+  }
+
   public resume() {
     if (this.ctx && this.ctx.state === "suspended") {
       this.ctx.resume().catch(() => {});
     }
   }
 
-  public attachLocalAudio(el: HTMLAudioElement | null) {
-    if (!el || this.attachedEl === el || this.failedEl === el) return;
+  public attachLocalDeck(deckIdx: 0 | 1, el: HTMLAudioElement | null) {
+    if (!el || this.attachedDecks[deckIdx] === el || this.failedDecks.has(el)) return;
     const ctx = this.ensureContext();
+    this.ensureDspChain(ctx);
+    if (!this.mixerBus) return;
 
     try {
       const source = ctx.createMediaElementSource(el);
-      this.attachedEl = el;
-
-      this.eqNodes = EQ_BANDS.map((freq, idx) => {
-        const filter = ctx.createBiquadFilter();
-        filter.type =
-          idx === 0
-            ? "lowshelf"
-            : idx === EQ_BANDS.length - 1
-            ? "highshelf"
-            : "peaking";
-        filter.frequency.value = freq;
-        filter.Q.value = 1.25;
-        filter.gain.value = this.currentGains[idx] ?? 0;
-        return filter;
-      });
-
-      let chain: AudioNode = source;
-      for (const node of this.eqNodes) {
-        chain.connect(node);
-        chain = node;
-      }
-
-      this.dryGain = ctx.createGain();
-      this.wetGain = ctx.createGain();
-      this.convolver = ctx.createConvolver();
-      this.analyser = ctx.createAnalyser();
-      this.analyser.fftSize = 128;
-      this.analyser.smoothingTimeConstant = 0.78;
-      this.freqBuf = new Uint8Array(this.analyser.frequencyBinCount);
-
-      this.dryGain.gain.value = 1;
-      this.wetGain.gain.value = 0;
-
-      chain.connect(this.dryGain);
-      this.dryGain.connect(this.analyser);
-
-      chain.connect(this.convolver);
-      this.convolver.connect(this.wetGain);
-      this.wetGain.connect(this.analyser);
-
-      this.analyser.connect(ctx.destination);
-      this.setReverb(this.currentReverb, true);
+      const gain = ctx.createGain();
+      gain.gain.value = deckIdx === 0 ? 1 : 0;
+      source.connect(gain);
+      gain.connect(this.mixerBus);
+      this.attachedDecks[deckIdx] = el;
+      this.deckGains[deckIdx] = gain;
     } catch (err) {
-      this.failedEl = el;
-      console.warn("Wav AudioEngine attach skipped:", err);
+      this.failedDecks.add(el);
+      console.warn("Wav AudioEngine deck attach skipped:", err);
+    }
+  }
+
+  public attachLocalAudio(el: HTMLAudioElement | null) {
+    this.attachLocalDeck(0, el);
+  }
+
+  public setDeckGainImmediate(deckIdx: 0 | 1, gain01: number) {
+    const ctx = this.ctx;
+    const node = this.deckGains[deckIdx];
+    if (!ctx || !node) return;
+    const clamped = Math.max(0, Math.min(1, gain01));
+    const now = ctx.currentTime;
+    node.gain.cancelScheduledValues(now);
+    node.gain.setValueAtTime(clamped, now);
+  }
+
+  public rampDeckGain(
+    deckIdx: 0 | 1,
+    from01: number,
+    to01: number,
+    durationSec: number,
+    curve: "in" | "out"
+  ) {
+    const ctx = this.ctx;
+    const node = this.deckGains[deckIdx];
+    if (!ctx || !node) return;
+    const now = ctx.currentTime;
+    const dur = Math.max(0.08, durationSec);
+    const startVal = Math.max(0, Math.min(1, from01));
+    const endVal = Math.max(0, Math.min(1, to01));
+
+    node.gain.cancelScheduledValues(now);
+    node.gain.setValueAtTime(startVal, now);
+
+    // 16-step equal-power sin/cos ramp (constant perceived loudness, WebKit-safe)
+    const steps = 16;
+    for (let i = 1; i <= steps; i++) {
+      const p = i / steps;
+      const val =
+        curve === "in"
+          ? startVal + (endVal - startVal) * Math.sin(p * Math.PI * 0.5)
+          : endVal + (startVal - endVal) * Math.cos(p * Math.PI * 0.5);
+      node.gain.linearRampToValueAtTime(Math.max(0, Math.min(1, val)), now + dur * p);
     }
   }
 

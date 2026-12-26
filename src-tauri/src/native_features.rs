@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use souvlaki::{
@@ -25,6 +26,13 @@ thread_local! {
 }
 
 pub fn init_media_controls(app: &tauri::App) {
+    // WAV_MACOS_NATIVE_MEDIA_DEDUPE: macOS uses WKWebView MediaSession directly to avoid duplicate Control Center cards
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     #[cfg(target_os = "windows")]
     let hwnd = app
         .get_webview_window("main")
@@ -66,6 +74,7 @@ pub fn init_media_controls(app: &tauri::App) {
         MEDIA_CONTROLS.with(|cell| {
             *cell.borrow_mut() = Some(controls);
         });
+    }
     }
 }
 
@@ -225,6 +234,31 @@ pub fn update_os_media(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(win) = app.get_webview_window("yt-engine") {
+            let cover = payload
+                .cover_url
+                .as_deref()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .unwrap_or("");
+            let msg = serde_json::json!({
+                "cmd": "meta",
+                "title": payload.title,
+                "artist": payload.artist,
+                "album": payload.album,
+                "coverUrl": cover,
+                "duration": payload.duration,
+                "position": payload.position,
+                "isPlaying": payload.is_playing,
+            });
+            let js = format!("window.__dhwaveCmd && window.__dhwaveCmd({});", msg);
+            let _ = win.eval(&js);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
     let _ = app.run_on_main_thread(move || {
         MEDIA_CONTROLS.with(|cell| {
             if let Some(controls) = cell.borrow_mut().as_mut() {
@@ -311,6 +345,7 @@ pub fn update_os_media(
             }
         });
     });
+    }
 }
 
 // =========================================================

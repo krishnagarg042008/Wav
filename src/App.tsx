@@ -433,8 +433,17 @@ export default function App() {
   offlineTracksRef.current = offlineTracks;
   const setPlaybackRef = useRef<(play: boolean) => void>(() => {});
   const handleSeekRef = useRef<(sec: number) => void>(() => {});
+  const audioRefB = useRef<HTMLAudioElement | null>(null);
+  const activeLocalDeckRef = useRef<0 | 1>(0);
+  const localFadeOutTimerRef = useRef<number | null>(null);
   const crossfadeLockRef = useRef<string | null>(null); // WAV_APP_OPT_V1
-  const lastSentFadeVolRef = useRef<number>(-1);
+  const preloadedTargetRef = useRef<string | null>(null);
+  const nextAutoIdxRef = useRef<{ forUid: string; nextIdx: number } | null>(null);
+  const pendingCrossfadeHandoffRef = useRef<{
+    uid: string;
+    fromSource: "yt" | "local";
+    durationSec: number;
+  } | null>(null);
   const lastAdvanceAtRef = useRef<number>(0);
   const trackLoadedAtRef = useRef<number>(0);
   const ytErrTimerRef = useRef<number | null>(null);
@@ -509,17 +518,35 @@ export default function App() {
   };
   effVolRef.current = muted ? 0 : volume;
 
+  const getLocalDeckEl = (idx: 0 | 1) => (idx === 0 ? audioRef.current : audioRefB.current);
+  const getActiveLocalAudio = () => getLocalDeckEl(activeLocalDeckRef.current);
+  const stopLocalFadeOutTimer = () => {
+    if (localFadeOutTimerRef.current !== null) {
+      window.clearTimeout(localFadeOutTimerRef.current);
+      localFadeOutTimerRef.current = null;
+    }
+  };
+  const stopAllLocalDecks = () => {
+    stopLocalFadeOutTimer();
+    audioRef.current?.pause();
+    audioRefB.current?.pause();
+    audioEngine.setDeckGainImmediate(0, activeLocalDeckRef.current === 0 ? 1 : 0);
+    audioEngine.setDeckGainImmediate(1, activeLocalDeckRef.current === 1 ? 1 : 0);
+  };
+
   const sendToYtBridge = (payload: {
     cmd: string;
     videoId?: string;
     time?: number;
     volume?: number;
+    duration?: number;
   }) => {
     invoke("yt_command", {
       cmd: payload.cmd,
       videoId: payload.videoId ?? null,
       time: payload.time ?? null,
       volume: payload.volume ?? null,
+      duration: payload.duration ?? null,
     }).catch(() => {});
   };
   const ambientActiveCount = Object.values(ambient).filter((v) => v > 0).length;
@@ -672,7 +699,7 @@ export default function App() {
         setIsPlaying(false);
         setIsBuffering(false);
         showToast("YouTube engine blocked or offline — Retry ya Local audio use karo.");
-      } else if (d.type === "state") {
+      } else if (d.type === "state" && activeSourceRef.current === "ytmusic") {
         if (d.state === 1) {
           if (ytErrTimerRef.current) {
             window.clearTimeout(ytErrTimerRef.current);
@@ -714,7 +741,7 @@ export default function App() {
           sendToYtBridge({ cmd: "seek", time: a });
           setCurrentTime(a);
         }
-      } else if (d.type === "error") {
+      } else if (d.type === "error" && activeSourceRef.current === "ytmusic") {
         consecutiveErrRef.current += 1;
         setIsBuffering(false);
         setIsPlaying(false);
@@ -774,14 +801,109 @@ export default function App() {
     );
     if (viewRef.current === "wrapped") setWrapped(loadWrapped());
 
+    const handoff =
+      pendingCrossfadeHandoffRef.current?.uid === currentTrack.uid
+        ? pendingCrossfadeHandoffRef.current
+        : null;
+    pendingCrossfadeHandoffRef.current = null;
+    preloadedTargetRef.current = null;
+    nextAutoIdxRef.current = null;
+
     const startLocalAudio = (streamUrl: string) => {
       if (cancelled) return;
       pendingYtIdRef.current = null;
-      sendToYtBridge({ cmd: "pause" });
-      const audio = audioRef.current;
-      if (audio) {
-        audioEngine.attachLocalAudio(audio);
+      const effVol01 = Math.max(0, Math.min(1, effVolRef.current / 100));
+
+      if (handoff && handoff.fromSource === "local") {
+        // Local/Offline -> Local/Offline: True overlapping dual-deck WebAudio crossfade
+        stopLocalFadeOutTimer();
+        const outIdx = activeLocalDeckRef.current;
+        const inIdx: 0 | 1 = outIdx === 0 ? 1 : 0;
+        const outAudio = getLocalDeckEl(outIdx);
+        const inAudio = getLocalDeckEl(inIdx);
+        activeLocalDeckRef.current = inIdx;
+
+        if (outAudio) audioEngine.attachLocalDeck(outIdx, outAudio);
+        if (inAudio) audioEngine.attachLocalDeck(inIdx, inAudio);
         audioEngine.resume();
+
+        if (outAudio && !outAudio.paused) {
+          audioEngine.rampDeckGain(outIdx, 1, 0, handoff.durationSec, "out");
+          localFadeOutTimerRef.current = window.setTimeout(() => {
+            localFadeOutTimerRef.current = null;
+            outAudio.pause();
+            audioEngine.setDeckGainImmediate(outIdx, 0);
+          }, Math.round(handoff.durationSec * 1000) + 150);
+        }
+
+        if (inAudio) {
+          if (inAudio.src !== streamUrl) {
+            inAudio.src = streamUrl;
+          }
+          try { inAudio.currentTime = 0; } catch {}
+          inAudio.volume = effVol01;
+          audioEngine.setDeckGainImmediate(inIdx, 0);
+          inAudio
+            .play()
+            .then(() => {
+              if (!cancelled) {
+                consecutiveErrRef.current = 0;
+                setIsPlaying(true);
+                audioEngine.rampDeckGain(inIdx, 0, 1, handoff.durationSec, "in");
+              }
+            })
+            .catch(() => {
+              if (!cancelled) setIsPlaying(false);
+            });
+        }
+        return;
+      }
+
+      if (handoff && handoff.fromSource === "yt") {
+        // YT -> Local/Offline: Smooth cross-source overlap
+        sendToYtBridge({ cmd: "fadeout", duration: handoff.durationSec });
+        stopLocalFadeOutTimer();
+        const deckIdx = activeLocalDeckRef.current;
+        const otherIdx: 0 | 1 = deckIdx === 0 ? 1 : 0;
+        const audio = getLocalDeckEl(deckIdx);
+        getLocalDeckEl(otherIdx)?.pause();
+        audioEngine.setDeckGainImmediate(otherIdx, 0);
+        if (audio) {
+          audioEngine.attachLocalDeck(deckIdx, audio);
+          audioEngine.resume();
+          if (audio.src !== streamUrl) audio.src = streamUrl;
+          try { audio.currentTime = 0; } catch {}
+          audio.volume = effVol01;
+          audioEngine.setDeckGainImmediate(deckIdx, 0);
+          audio
+            .play()
+            .then(() => {
+              if (!cancelled) {
+                consecutiveErrRef.current = 0;
+                setIsPlaying(true);
+                audioEngine.rampDeckGain(deckIdx, 0, 1, handoff.durationSec, "in");
+              }
+            })
+            .catch(() => {
+              if (!cancelled) setIsPlaying(false);
+            });
+        }
+        return;
+      }
+
+      // Standard manual switch to Local/Offline (instant full volume, release YT Now Playing)
+      sendToYtBridge({ cmd: "stop" });
+      stopLocalFadeOutTimer();
+      const deckIdx = activeLocalDeckRef.current;
+      const otherIdx: 0 | 1 = deckIdx === 0 ? 1 : 0;
+      getLocalDeckEl(otherIdx)?.pause();
+      audioEngine.setDeckGainImmediate(otherIdx, 0);
+
+      const audio = getLocalDeckEl(deckIdx);
+      if (audio) {
+        audioEngine.attachLocalDeck(deckIdx, audio);
+        audioEngine.resume();
+        audioEngine.setDeckGainImmediate(deckIdx, 1);
         audio.src = streamUrl;
         if (resumeAt > 2) {
           audio.addEventListener(
@@ -794,7 +916,7 @@ export default function App() {
             { once: true }
           );
         }
-        audio.volume = muted ? 0 : (crossfadeEnabled ? Math.min(0.25, volume / 100) : volume / 100);
+        audio.volume = effVol01;
         audio
           .play()
           .then(() => {
@@ -819,7 +941,6 @@ export default function App() {
         : offlineHit?.stream_url;
 
     crossfadeLockRef.current = null;
-    lastSentFadeVolRef.current = -1;
     if (localStreamUrl) {
       startLocalAudio(localStreamUrl);
     } else if (currentTrack.source === "local" && currentTrack.localPath) {
@@ -853,14 +974,46 @@ export default function App() {
           }
         });
     } else if (currentTrack.source === "ytmusic" && currentTrack.ytId) {
-      audioRef.current?.pause();
       pendingYtSeekRef.current = resumeAt > 2 ? resumeAt : 0;
-      if (ytReadyRef.current) {
-        sendToYtBridge({ cmd: "load", videoId: currentTrack.ytId });
+      if (handoff && handoff.fromSource === "yt" && ytReadyRef.current) {
+        // YT -> YT: True overlapping dual-deck crossfade inside yt-engine
+        stopAllLocalDecks();
+        sendToYtBridge({
+          cmd: "crossfade",
+          videoId: currentTrack.ytId,
+          duration: handoff.durationSec,
+        });
+      } else if (handoff && handoff.fromSource === "local" && ytReadyRef.current) {
+        // Local/Offline -> YT: Smooth cross-source overlap
+        stopLocalFadeOutTimer();
+        const outIdx = activeLocalDeckRef.current;
+        const outAudio = getLocalDeckEl(outIdx);
+        const otherIdx: 0 | 1 = outIdx === 0 ? 1 : 0;
+        getLocalDeckEl(otherIdx)?.pause();
+        if (outAudio && !outAudio.paused) {
+          audioEngine.attachLocalDeck(outIdx, outAudio);
+          audioEngine.rampDeckGain(outIdx, 1, 0, handoff.durationSec, "out");
+          localFadeOutTimerRef.current = window.setTimeout(() => {
+            localFadeOutTimerRef.current = null;
+            outAudio.pause();
+            audioEngine.setDeckGainImmediate(outIdx, 0);
+          }, Math.round(handoff.durationSec * 1000) + 150);
+        }
+        sendToYtBridge({
+          cmd: "fadein",
+          videoId: currentTrack.ytId,
+          duration: handoff.durationSec,
+        });
       } else {
-        pendingYtIdRef.current = currentTrack.ytId;
-        if (ytApiFailed) {
-          showToast("YouTube engine offline — retry karo ya Offline Vault use karo.");
+        // Standard manual switch to YT (instant full volume, no dip)
+        stopAllLocalDecks();
+        if (ytReadyRef.current) {
+          sendToYtBridge({ cmd: "load", videoId: currentTrack.ytId });
+        } else {
+          pendingYtIdRef.current = currentTrack.ytId;
+          if (ytApiFailed) {
+            showToast("YouTube engine offline — retry karo ya Offline Vault use karo.");
+          }
         }
       }
     }
@@ -978,13 +1131,68 @@ export default function App() {
 
   useEffect(() => {
     const effVol = muted ? 0 : volume;
-    lastSentFadeVolRef.current = effVol;
     audioEngine.setMasterMuted(muted || volume === 0);
     if (audioRef.current) audioRef.current.volume = effVol / 100;
+    if (audioRefB.current) audioRefB.current.volume = effVol / 100;
     if (ytReadyRef.current) {
       sendToYtBridge({ cmd: "volume", volume: effVol });
     }
-  }, [volume, muted, crossfadeEnabled]);
+  }, [volume, muted]);
+
+  // WAV_LOCAL_MEDIA_SESSION: Clean OS Now Playing card for Local/Offline tracks (yields when YT is active)
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (!currentTrack || !usesLocalAudio) {
+      try {
+        ms.metadata = null;
+        ms.playbackState = "none";
+      } catch {}
+      return;
+    }
+
+    try {
+      const art = currentTrack.dataThumbnail || currentTrack.thumbnail;
+      if (typeof MediaMetadata !== "undefined") {
+        ms.metadata = new MediaMetadata({
+          title: currentTrack.title || "Wav",
+          artist: currentTrack.artist || "",
+          album: currentTrack.album || "",
+          artwork: art ? [{ src: art }] : [],
+        });
+      }
+      ms.playbackState = isPlaying ? "playing" : "paused";
+      ms.setActionHandler("play", () => setPlaybackRef.current(true));
+      ms.setActionHandler("pause", () => setPlaybackRef.current(false));
+      ms.setActionHandler("nexttrack", () => playNextRef.current());
+      ms.setActionHandler("previoustrack", () => playPrevRef.current());
+      ms.setActionHandler("seekto", (d) => {
+        if (d && typeof d.seekTime === "number" && isFinite(d.seekTime)) {
+          handleSeekRef.current(d.seekTime);
+        }
+      });
+      ms.setActionHandler("seekforward", null);
+      ms.setActionHandler("seekbackward", null);
+      if (ms.setPositionState && isFinite(duration) && duration > 1) {
+        ms.setPositionState({
+          duration,
+          playbackRate: 1,
+          position: Math.max(0, Math.min(duration, currentTime)),
+        });
+      }
+    } catch {}
+  }, [
+    currentTrack?.uid,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.album,
+    currentTrack?.thumbnail,
+    currentTrack?.dataThumbnail,
+    usesLocalAudio,
+    isPlaying,
+    Math.floor(duration),
+    Math.floor(currentTime / 4),
+  ]);
 
   const setPlaybackExplicit = (shouldPlay: boolean) => {
     if (!currentTrack) return;
@@ -995,15 +1203,19 @@ export default function App() {
       setRestorePlayNonce((n) => n + 1);
       return;
     }
-    if (usesLocalAudio && audioRef.current) {
+    const activeLocal = getActiveLocalAudio();
+    if (usesLocalAudio && activeLocal) {
       if (shouldPlay) {
-        audioRef.current.play().catch(() => {});
+        audioEngine.setDeckGainImmediate(activeLocalDeckRef.current, 1);
+        activeLocal.play().catch(() => {});
         setIsPlaying(true);
       } else {
-        audioRef.current.pause();
+        stopAllLocalDecks();
+        sendToYtBridge({ cmd: "pause" });
         setIsPlaying(false);
       }
     } else if (ytReadyRef.current) {
+      if (!shouldPlay) stopAllLocalDecks();
       sendToYtBridge({ cmd: shouldPlay ? "play" : "pause" });
       setIsPlaying(shouldPlay);
     }
@@ -1017,15 +1229,19 @@ export default function App() {
       setRestorePlayNonce((n) => n + 1);
       return;
     }
-    if (usesLocalAudio && audioRef.current) {
-      if (audioRef.current.paused) {
-        audioRef.current.play().catch(() => {});
+    const activeLocal = getActiveLocalAudio();
+    if (usesLocalAudio && activeLocal) {
+      if (activeLocal.paused) {
+        audioEngine.setDeckGainImmediate(activeLocalDeckRef.current, 1);
+        activeLocal.play().catch(() => {});
         setIsPlaying(true);
       } else {
-        audioRef.current.pause();
+        stopAllLocalDecks();
+        sendToYtBridge({ cmd: "pause" });
         setIsPlaying(false);
       }
     } else if (ytReadyRef.current) {
+      if (isPlaying) stopAllLocalDecks();
       sendToYtBridge({ cmd: isPlaying ? "pause" : "play" });
     }
   };
@@ -1351,48 +1567,118 @@ export default function App() {
     }).catch(() => {});
   }, [discordEnabled, discordClientId, currentTrack?.uid, isPlaying, Math.floor(duration), Math.floor(currentTime / 10)]);
 
-  // Smooth Crossfade (fade-in + fade-out + seamless auto-advance)
+  // True Dual-Deck Overlapping Crossfade (Pre-buffer standby deck -> Equal-Power Overlap)
   useEffect(() => {
-    if (!crossfadeEnabled || !currentTrack || !isPlaying || muted) return;
-    const baseVol = volume;
-    if (baseVol <= 0) return;
-
-    const fadeInDur = Math.min(crossfadeSec, 2.5);
+    if (!crossfadeEnabled || !currentTrack || !isPlaying || isBuffering) return;
     const validDuration = isFinite(duration) && duration > 0;
-    const remaining = validDuration ? duration - currentTime : 999;
-    const settled = Date.now() - trackLoadedAtRef.current > 1200;
+    if (!validDuration || duration <= crossfadeSec + 6) return;
+    if (queue.length <= 1 || loopA !== null || repeatMode === "one") return;
+    if (Date.now() - trackLoadedAtRef.current < 1500) return;
 
-    let factor = 1;
-    if (validDuration && currentTime < fadeInDur && duration > fadeInDur + 3) {
-      factor = 0.2 + 0.8 * Math.max(0, currentTime / fadeInDur);
-    } else if (
-      settled &&
-      validDuration &&
-      queue.length > 1 &&
-      loopA === null &&
-      repeatMode !== "one" &&
-      (repeatMode === "all" || shuffle || currentIndex + 1 < queue.length) &&
-      duration > crossfadeSec + 6 &&
-      remaining <= crossfadeSec &&
-      remaining > 0
-    ) {
-      factor = Math.max(0.08, remaining / crossfadeSec);
-      if (remaining <= 0.65 && crossfadeLockRef.current !== currentTrack.uid) {
-        crossfadeLockRef.current = currentTrack.uid;
-        lastAdvanceAtRef.current = Date.now();
-        handleTrackEndedRef.current();
+    const remaining = duration - currentTime;
+    if (remaining <= 0.2 || remaining > crossfadeSec + 9) return;
+
+    // Resolve deterministic next track index so preload and overlap match 100%
+    let nextIdx = -1;
+    if (shuffle && queue.length > 1) {
+      if (
+        nextAutoIdxRef.current &&
+        nextAutoIdxRef.current.forUid === currentTrack.uid &&
+        nextAutoIdxRef.current.nextIdx >= 0 &&
+        nextAutoIdxRef.current.nextIdx < queue.length &&
+        nextAutoIdxRef.current.nextIdx !== currentIndex
+      ) {
+        nextIdx = nextAutoIdxRef.current.nextIdx;
+      } else {
+        nextIdx = pickRandomNextIndex(currentIndex, queue.length);
+        nextAutoIdxRef.current = { forUid: currentTrack.uid, nextIdx };
+      }
+    } else if (currentIndex + 1 < queue.length) {
+      nextIdx = currentIndex + 1;
+    } else if (repeatMode === "all") {
+      nextIdx = 0;
+    }
+
+    if (nextIdx < 0 || nextIdx === currentIndex) return;
+    const nextTrack = queue[nextIdx];
+    if (!nextTrack) return;
+
+    // Phase 1: Silently pre-buffer incoming track ~8s before crossfade starts
+    const preloadKey = `${currentTrack.uid}::${nextTrack.uid}`;
+    if (preloadedTargetRef.current !== preloadKey && remaining <= crossfadeSec + 8.5) {
+      preloadedTargetRef.current = preloadKey;
+      const nextOffline =
+        nextTrack.source === "ytmusic" && nextTrack.ytId
+          ? offlineTracksRef.current.find((o) => o.yt_id === nextTrack.ytId)
+          : undefined;
+      const nextLocalUrl =
+        nextTrack.source === "local" ? nextTrack.localUrl : nextOffline?.stream_url;
+
+      if (nextLocalUrl) {
+        const standbyIdx: 0 | 1 = usesLocalAudio
+          ? (activeLocalDeckRef.current === 0 ? 1 : 0)
+          : activeLocalDeckRef.current;
+        const standbyEl = getLocalDeckEl(standbyIdx);
+        if (standbyEl && standbyEl.paused) {
+          audioEngine.attachLocalDeck(standbyIdx, standbyEl);
+          audioEngine.setDeckGainImmediate(standbyIdx, 0);
+          standbyEl.preload = "auto";
+          if (standbyEl.src !== nextLocalUrl) {
+            standbyEl.src = nextLocalUrl;
+            standbyEl.load();
+          }
+        }
+      } else if (nextTrack.source === "local" && nextTrack.localPath) {
+        invoke<ResolvedLocalUrls[]>("resolve_local_paths", { paths: [nextTrack.localPath] })
+          .then((res) => {
+            const hit = res[0];
+            if (!hit) return;
+            setQueue((prev) =>
+              prev.map((t) =>
+                t.uid === nextTrack.uid
+                  ? {
+                      ...t,
+                      localUrl: hit.stream_url,
+                      thumbnail: hit.cover_url || t.thumbnail,
+                      dataThumbnail: hit.cover_url || t.dataThumbnail,
+                    }
+                  : t
+              )
+            );
+          })
+          .catch(() => {});
+      } else if (nextTrack.source === "ytmusic" && nextTrack.ytId && ytReadyRef.current) {
+        sendToYtBridge({ cmd: "preload", videoId: nextTrack.ytId });
       }
     }
 
-    const scaled = Math.round(baseVol * factor);
-    if (lastSentFadeVolRef.current === scaled) return;
-    lastSentFadeVolRef.current = scaled;
-    if (usesLocalAudio && audioRef.current) {
-      audioRef.current.volume = Math.max(0, Math.min(1, scaled / 100));
-    } else if (ytReadyRef.current) {
-      sendToYtBridge({ cmd: "volume", volume: scaled });
+    // Phase 2: Trigger seamless overlapping crossfade right at crossfadeSec remaining
+    if (remaining <= crossfadeSec && crossfadeLockRef.current !== currentTrack.uid) {
+      crossfadeLockRef.current = currentTrack.uid;
+      lastAdvanceAtRef.current = Date.now();
+      const fadeDur = Math.max(1.5, Math.min(crossfadeSec, remaining - 0.15));
+      pendingCrossfadeHandoffRef.current = {
+        uid: nextTrack.uid,
+        fromSource: usesLocalAudio ? "local" : "yt",
+        durationSec: fadeDur,
+      };
+      setCurrentIndex(nextIdx);
     }
-  }, [currentTime, duration, isPlaying, crossfadeEnabled, crossfadeSec, volume, muted, queue.length, loopA, repeatMode, shuffle, currentIndex, currentTrack?.uid, usesLocalAudio]);
+  }, [
+    currentTime,
+    duration,
+    isPlaying,
+    isBuffering,
+    crossfadeEnabled,
+    crossfadeSec,
+    queue,
+    loopA,
+    repeatMode,
+    shuffle,
+    currentIndex,
+    currentTrack?.uid,
+    usesLocalAudio,
+  ]);
 
   // Offline Cache handlers
   const handleCacheTrackOffline = async (track: Track) => {
@@ -2059,8 +2345,9 @@ export default function App() {
       saveLastPlayed(currentTrack, sec);
       return;
     }
-    if (usesLocalAudio && audioRef.current) {
-      audioRef.current.currentTime = sec;
+    const activeLocal = getActiveLocalAudio();
+    if (usesLocalAudio && activeLocal) {
+      activeLocal.currentTime = sec;
     } else if (ytReadyRef.current) {
       sendToYtBridge({ cmd: "seek", time: sec });
     }
@@ -2452,7 +2739,7 @@ export default function App() {
     if (idx === cur) {
       if (next.length === 0) {
         setIsPlaying(false);
-        audioRef.current?.pause();
+        stopAllLocalDecks();
         sendToYtBridge({ cmd: "pause" });
         setCurrentIndex(-1);
       } else {
@@ -2473,55 +2760,70 @@ export default function App() {
         thumbnail={activeArt}
       />
 
-      <audio
-        crossOrigin="anonymous"
-        ref={audioRef}
-        onTimeUpdate={(e) => {
-          const ct = e.currentTarget.currentTime;
-          setCurrentTime(ct);
-          const { a, b } = loopRef.current;
-          if (a !== null && b !== null && b > a + 0.5 && ct >= b) {
-            e.currentTarget.currentTime = a;
-            setCurrentTime(a);
-          }
-        }}
-        onLoadedMetadata={(e) => {
-          const dur = e.currentTarget.duration;
-          if (isFinite(dur) && dur > 0) setDuration(dur);
-        }}
-        onEnded={() => {
-          if (Date.now() - lastAdvanceAtRef.current < 1800) return;
-          lastAdvanceAtRef.current = Date.now();
-          handleTrackEnded();
-        }}
-        onPlay={() => {
-          setIsBuffering(false);
-          setIsPlaying(true);
-        }}
-        onPause={() => {
-          setIsPlaying(false);
-          if (currentTrackRef.current && restoredUidRef.current !== currentTrackRef.current.uid) {
-            saveLastPlayed(currentTrackRef.current, currentTimeRef.current);
-          }
-        }}
-        onWaiting={() => setIsBuffering(true)}
-        onCanPlay={() => setIsBuffering(false)}
-        onError={() => {
-          setIsBuffering(false);
-          setIsPlaying(false);
-          consecutiveErrRef.current += 1;
-          if (ytErrTimerRef.current) window.clearTimeout(ytErrTimerRef.current);
-          if (consecutiveErrRef.current >= 3) {
-            showToast("Audio file unreadable ya missing hai.");
-          } else {
-            showToast("Audio load error — next track try kar raha hoon...");
-            ytErrTimerRef.current = window.setTimeout(() => {
-              ytErrTimerRef.current = null;
-              playNextRef.current();
-            }, 900);
-          }
-        }}
-      />
+      {([0, 1] as const).map((deckIdx) => (
+        <audio
+          key={deckIdx}
+          crossOrigin="anonymous"
+          ref={deckIdx === 0 ? audioRef : audioRefB}
+          onTimeUpdate={(e) => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            const ct = e.currentTarget.currentTime;
+            setCurrentTime(ct);
+            const { a, b } = loopRef.current;
+            if (a !== null && b !== null && b > a + 0.5 && ct >= b) {
+              e.currentTarget.currentTime = a;
+              setCurrentTime(a);
+            }
+          }}
+          onLoadedMetadata={(e) => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            const dur = e.currentTarget.duration;
+            if (isFinite(dur) && dur > 0) setDuration(dur);
+          }}
+          onEnded={() => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            if (Date.now() - lastAdvanceAtRef.current < 1800) return;
+            lastAdvanceAtRef.current = Date.now();
+            handleTrackEnded();
+          }}
+          onPlay={() => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            setIsBuffering(false);
+            setIsPlaying(true);
+          }}
+          onPause={() => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            setIsPlaying(false);
+            if (currentTrackRef.current && restoredUidRef.current !== currentTrackRef.current.uid) {
+              saveLastPlayed(currentTrackRef.current, currentTimeRef.current);
+            }
+          }}
+          onWaiting={() => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            setIsBuffering(true);
+          }}
+          onCanPlay={() => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            setIsBuffering(false);
+          }}
+          onError={() => {
+            if (activeLocalDeckRef.current !== deckIdx || activeSourceRef.current !== "local") return;
+            setIsBuffering(false);
+            setIsPlaying(false);
+            consecutiveErrRef.current += 1;
+            if (ytErrTimerRef.current) window.clearTimeout(ytErrTimerRef.current);
+            if (consecutiveErrRef.current >= 3) {
+              showToast("Audio file unreadable ya missing hai.");
+            } else {
+              showToast("Audio load error — next track try kar raha hoon...");
+              ytErrTimerRef.current = window.setTimeout(() => {
+                ytErrTimerRef.current = null;
+                playNextRef.current();
+              }, 900);
+            }
+          }}
+        />
+      ))}
 
       <input
         ref={fileInputRef}
